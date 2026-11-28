@@ -86,6 +86,13 @@ def main(argv):
         else:
             f.write(json.dumps({"type": "assistant", "message": {
                 "role": "assistant", "content": [{"type": "text", "text": "done"}]}}) + "\n")
+    if os.environ.get("MOCK_CLOSE_TTY"):
+        # A session on its way out: the terminal is closed a moment before the process is gone.
+        print("mock closing", flush=True)
+        for fd in (0, 1, 2):
+            os.close(fd)
+        time.sleep(float(os.environ.get("MOCK_WAIT", "1")))
+        os._exit(0)
     if limited:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         signal.signal(signal.SIGINT, lambda *_: sys.exit(130))

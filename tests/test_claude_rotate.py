@@ -627,6 +627,20 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(code, 3, output)
         self.assertIn("mock resumed", output)
 
+    def test_terminal_input_after_session_closes_its_terminal(self):
+        typed = 0
+
+        def type_ahead(proc, output, master, slave):
+            nonlocal typed
+            # Keep typing while the session exits; on macOS these writes reach a closed pty.
+            if b"mock closing" in output:
+                typed += os.write(master, b"x")
+
+        code, output = self.rotate_tty(callback=type_ahead, MOCK_CLOSE_TTY="1", MOCK_WAIT="0.5")
+        self.assertTrue(typed, output)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("Traceback", output)
+
     def test_interactive_quit_without_hook_stays_quit(self):
         r = self.rotate([], MOCK_LIMITED="default", MOCK_NO_STOP_HOOK="1", MOCK_WAIT="2")
         # the mock waits for SIGTERM that never comes and exits 3 after its own timeout
