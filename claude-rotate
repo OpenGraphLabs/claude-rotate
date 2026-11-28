@@ -849,7 +849,12 @@ def run_terminal(cmd, env, cwd, stop):
             if input_fd in ready:
                 data = os.read(input_fd, 65536)
                 if data:
-                    write_all(master, data)
+                    try:
+                        write_all(master, data)
+                    except OSError as exc:
+                        # The child closed its terminal while exiting; drop the input.
+                        if exc.errno != errno.EIO:
+                            raise
                 else:
                     cancelled = True
                     send(signal.SIGHUP)
