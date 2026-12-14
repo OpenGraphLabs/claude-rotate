@@ -504,6 +504,21 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("with claude-opus-5-5", r.stderr)
         self.assertIn("fable", self.state()["default"]["models"])
 
+    def test_limit_in_background_session_stops_it_before_resuming(self):
+        agents = Path(self.tmp.name) / "agents.json"
+        r = self.rotate(["--model", "fable"], MOCK_LIMITED="default", MOCK_LIMIT_TEXT=FABLE_TEXT,
+                        MOCK_FREE_MODEL="claude-opus-5-5", MOCK_AGENTS=str(agents),
+                        MOCK_BACKGROUND="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first, stop, resumed = self.invocations()
+        sid = resumed["argv"][resumed["argv"].index("--resume") + 1]
+        self.assertEqual(stop["argv"], ["stop", sid[:8]])
+        self.assertEqual(resumed["account"], "default")
+        self.assertEqual(resumed["argv"][resumed["argv"].index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(json.loads(agents.read_text()), [])
+        self.assertIn(f"stopped background session {sid[:8]}", r.stderr)
+        self.assertIn("mock finished", r.stdout)
+
     def test_weekly_limit_moves_fable_session_onto_opus_when_fable_is_limited_there(self):
         self.home.mkdir(parents=True, exist_ok=True)
         (self.home / "state.json").write_text(json.dumps(
