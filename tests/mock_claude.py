@@ -7,8 +7,9 @@ StopFailure hook, then waiting to be stopped unless --print); a run with `--mode
 is never limited. Every invocation is appended to MOCK_LOG as one JSON line.
 
 Background sessions live in the JSON list at MOCK_AGENTS: `agents --json` prints it, `stop <id>`
-removes an entry, and `--resume` of a listed session is refused as Claude Code refuses it. With
-MOCK_BACKGROUND a limited session lists itself there, as a session moved to the background does.
+removes an entry, and `--resume` of a listed background session is refused as Claude Code refuses
+it. With MOCK_AGENT_KIND a limited session lists itself there with that kind: "background", as a
+session moved to the background does, or "interactive".
 """
 import json
 import os
@@ -73,7 +74,7 @@ def main(argv):
         write_agents([a for a in read_agents() if a["id"] != argv[1]])
         print(f"stopped {argv[1]}")
         return 0
-    if resume and any(a["sessionId"] == resume for a in read_agents()):
+    if resume and any(a["sessionId"] == resume and a["kind"] == "background" for a in read_agents()):
         print(f"Error: That session is running in the background ({resume[:8]}).", file=sys.stderr)
         return 1
 
@@ -117,9 +118,9 @@ def main(argv):
         time.sleep(float(os.environ.get("MOCK_WAIT", "1")))
         os._exit(0)
     if limited:
-        if os.environ.get("MOCK_BACKGROUND"):
-            write_agents(read_agents() + [
-                {"id": session_id[:8], "kind": "background", "sessionId": session_id}])
+        if os.environ.get("MOCK_AGENT_KIND"):
+            write_agents(read_agents() + [{"id": session_id[:8], "sessionId": session_id,
+                                           "kind": os.environ["MOCK_AGENT_KIND"]}])
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
         if os.environ.get("MOCK_REPORT_RESIZE"):
