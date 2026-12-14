@@ -5,6 +5,10 @@ Reads the --settings hooks the wrapper passes, runs SessionStart, writes a trans
 account it runs on is listed in MOCK_LIMITED ends the turn with the usage-limit error (running the
 StopFailure hook, then waiting to be stopped unless --print); a run with `--model MOCK_FREE_MODEL`
 is never limited. Every invocation is appended to MOCK_LOG as one JSON line.
+
+Background sessions live in the JSON list at MOCK_AGENTS: `agents --json` prints it, `stop <id>`
+removes an entry, and `--resume` of a listed session is refused as Claude Code refuses it. With
+MOCK_BACKGROUND a limited session lists itself there, as a session moved to the background does.
 """
 import json
 import os
@@ -31,7 +35,19 @@ def run_hooks(settings, event, payload):
         subprocess.run(cmd, shell=True, input=json.dumps(payload), text=True, check=False)
 
 
+def read_agents():
+    path = os.environ.get("MOCK_AGENTS")
+    return json.loads(Path(path).read_text()) if path and Path(path).exists() else []
+
+
+def write_agents(agents):
+    Path(os.environ["MOCK_AGENTS"]).write_text(json.dumps(agents))
+
+
 def main(argv):
+    if argv == ["agents", "--json"]:
+        print(json.dumps(read_agents()))
+        return 0
     settings, resume, printing, model = {}, None, False, None
     i = 0
     while i < len(argv):
@@ -53,6 +69,13 @@ def main(argv):
                             "tty": sys.stdin.isatty(),
                             "size": list(fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
                             if sys.stdin.isatty() else None}) + "\n")
+    if argv[:1] == ["stop"]:
+        write_agents([a for a in read_agents() if a["id"] != argv[1]])
+        print(f"stopped {argv[1]}")
+        return 0
+    if resume and any(a["sessionId"] == resume for a in read_agents()):
+        print(f"Error: That session is running in the background ({resume[:8]}).", file=sys.stderr)
+        return 1
 
     session_id = resume or str(uuid.uuid4())
     transcript = Path(os.environ["MOCK_TRANSCRIPTS"]) / f"{session_id}.jsonl"
@@ -94,6 +117,9 @@ def main(argv):
         time.sleep(float(os.environ.get("MOCK_WAIT", "1")))
         os._exit(0)
     if limited:
+        if os.environ.get("MOCK_BACKGROUND"):
+            write_agents(read_agents() + [
+                {"id": session_id[:8], "kind": "background", "sessionId": session_id}])
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
         if os.environ.get("MOCK_REPORT_RESIZE"):
