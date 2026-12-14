@@ -683,9 +683,10 @@ def stop_background(claude, env, session_id):
         for agent in agents if isinstance(agents, list) else []:
             if (isinstance(agent, dict) and agent.get("kind") == "background"
                     and agent.get("sessionId") == session_id and agent.get("id")):
-                subprocess.run([claude, "stop", agent["id"]], env=env, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=60)
-                return agent["id"]
+                stopped = subprocess.run([claude, "stop", agent["id"]], env=env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         timeout=60)
+                return agent["id"] if stopped.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return None
