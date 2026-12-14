@@ -13,7 +13,9 @@ the wrapper the parent session id; StopFailure and SubagentStop persist quota er
 switch when another account is free. Interactive runs also watch Claude's stopped usage-limit
 banner through a PTY, because that UI notice need not produce an API error or transcript entry.
 After Claude exits, saved evidence (or a final transcript error) selects the next account and
-resumes the parent with `--resume <session> -- <continue prompt>`.
+resumes the parent with `--resume <session> -- <continue prompt>`. A parent that Claude Code moved
+to a background session is stopped there first (`claude stop`), since a running session cannot be
+resumed elsewhere.
 
 A limit that names one model ("You've reached your Fable limit") is recorded for that model only:
 the account stays usable and new sessions prefer accounts with no model limit. A session that hits
@@ -669,6 +671,26 @@ def command_line(parts, settings):
     return head + ["--settings", settings] + tail
 
 
+def stop_background(claude, env, session_id):
+    """Stop the background session that runs `session_id`, so it can be resumed here; return its
+    short id, or None. Claude Code refuses to resume a session another process runs. A session moved
+    to the background inherits the wrapper's hooks, so its limit stops this terminal's claude while
+    the background process keeps the conversation."""
+    try:
+        listed = subprocess.run([claude, "agents", "--json"], env=env, capture_output=True,
+                                text=True, timeout=30)
+        agents = json.loads(listed.stdout)
+        for agent in agents if isinstance(agents, list) else []:
+            if (isinstance(agent, dict) and agent.get("kind") == "background"
+                    and agent.get("sessionId") == session_id and agent.get("id")):
+                subprocess.run([claude, "stop", agent["id"]], env=env, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=60)
+                return agent["id"]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
 def resume_parts(parts, session_id, prompt, model=None):
     drop = SESSION_FLAGS | ({"--model"} if model else set())
     kept = [(n, t) for n, t in parts if n is not None and n != "--" and n not in drop]
@@ -982,6 +1004,10 @@ def cmd_run(args):
                           else "no_free_account" if not target else "user_exit")
                 return code
             (nxt, switch), sid = target, session["session_id"]
+            background = stop_background(claude, account_env(account), sid)
+            if background:
+                info(f"stopped background session {background} to resume it here")
+                log_event(run, account, "background_stopped", session_id=sid, id=background)
             prev, account, cwd = account, nxt, session.get("cwd") or cwd
             info(f"resuming session {sid} on {account}" + (f" with {switch}" if switch else ""))
             log_event(run, prev, "resuming", session_id=sid, next_account=account, next_model=switch)
