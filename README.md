@@ -232,6 +232,11 @@ fallback is recorded but does not restart the parent, whose own model is a separ
 **Relaunch.** The original arguments are kept except anything that chooses a conversation
 (`-c`, `--resume`, `--session-id`, `--worktree`, positional prompt, ...), then
 `--resume <session> -- <continue_prompt>` is appended.
+A session moved to the background (`claude --bg`, or sent there from the terminal) keeps the
+wrapper's hooks, so its limit stops the wrapper's own `claude` while the background process keeps
+the conversation, and Claude Code refuses to resume a session that is still running. The wrapper
+therefore stops that background session first (`claude agents --json`, then `claude stop <id>`)
+and resumes it in its own terminal.
 The resumed session is the parent, not the subagent that hit a limit. Interrupted background
 work may need to be restarted by that parent; rotation does not preserve live child processes.
 Every account launch gets a different run id so a late hook cannot stop the new account's run.
