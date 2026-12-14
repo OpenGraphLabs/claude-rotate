@@ -508,7 +508,7 @@ class EndToEnd(unittest.TestCase):
         agents = Path(self.tmp.name) / "agents.json"
         r = self.rotate(["--model", "fable"], MOCK_LIMITED="default", MOCK_LIMIT_TEXT=FABLE_TEXT,
                         MOCK_FREE_MODEL="claude-opus-5-5", MOCK_AGENTS=str(agents),
-                        MOCK_BACKGROUND="1")
+                        MOCK_AGENT_KIND="background")
         self.assertEqual(r.returncode, 0, r.stderr)
         first, stop, resumed = self.invocations()
         sid = resumed["argv"][resumed["argv"].index("--resume") + 1]
@@ -518,6 +518,17 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(json.loads(agents.read_text()), [])
         self.assertIn(f"stopped background session {sid[:8]}", r.stderr)
         self.assertIn("mock finished", r.stdout)
+
+    def test_limit_leaves_an_interactive_session_with_the_same_id_running(self):
+        agents = Path(self.tmp.name) / "agents.json"
+        r = self.rotate(["--model", "fable"], MOCK_LIMITED="default", MOCK_LIMIT_TEXT=FABLE_TEXT,
+                        MOCK_FREE_MODEL="claude-opus-5-5", MOCK_AGENTS=str(agents),
+                        MOCK_AGENT_KIND="interactive")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first, resumed = self.invocations()
+        self.assertIn("--resume", resumed["argv"])
+        self.assertEqual([a["kind"] for a in json.loads(agents.read_text())], ["interactive"])
+        self.assertNotIn("stopped background session", r.stderr)
 
     def test_weekly_limit_moves_fable_session_onto_opus_when_fable_is_limited_there(self):
         self.home.mkdir(parents=True, exist_ok=True)
