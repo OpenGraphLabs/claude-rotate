@@ -79,6 +79,11 @@ Five steps, about two minutes. Assumes `claude` is installed and signed in to yo
    Claude continues the turn it was in the middle of. Nothing else changes: same project, same
    settings, same memory, same transcript.
 
+`account list` marks a slot `same login as NAME` when two slots are signed in to one account, which
+happens when the browser was still signed in to the first one. Such a slot adds no quota; run
+`claude-rotate account login SLOT` again and open the link in a private window. Signing a slot in
+to a different account clears the limits and usage recorded for the old one.
+
 ### Day to day
 
 - **Which account am I on?** The `[claude-rotate] account ...` line at the top of every session,

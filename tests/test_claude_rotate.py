@@ -453,6 +453,24 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("main@example.com", out)
         self.assertIn("not signed in", out)
 
+    def test_same_login_twice_is_reported_until_the_slot_is_signed_in_again(self):
+        r = self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="main@example.com")
+        self.assertIn("default is signed in to the same account", r.stderr)
+        self.assertIn("same login as default", self.rotate(["account", "list"]).stdout)
+        limits = {a: {"models": {"fable": {"limited_until": 10**12, "recorded_at": 0}}}
+                  for a in ("default", "dev")}
+        (self.home / "state.json").write_text(json.dumps(limits))
+        reading = {"seven_day": {"used_percentage": 51, "resets_at": 10**12, "read_at": 0}}
+        (self.home / "usage.json").write_text(json.dumps({"default": reading, "dev": reading}))
+        # Signing in to the same account again changes nothing; another account starts clean.
+        self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="main@example.com")
+        self.assertEqual(self.state(), limits)
+        r = self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="dev@example.com")
+        self.assertNotIn("same account", r.stderr)
+        self.assertNotIn("same login", self.rotate(["account", "list"]).stdout)
+        self.assertEqual(list(self.state()), ["default"])
+        self.assertEqual(list(json.loads((self.home / "usage.json").read_text())), ["default"])
+
     def test_print_run_moves_to_next_account(self):
         r = self.rotate(["-p", "hello", "--model", "opus"], MOCK_LIMITED="default")
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -10,6 +10,8 @@ Background sessions live in the JSON list at MOCK_AGENTS: `agents --json` prints
 removes an entry, and `--resume` of a listed background session is refused as Claude Code refuses
 it. With MOCK_AGENT_KIND a limited session lists itself there with that kind: "background", as a
 session moved to the background does, or "interactive".
+
+`auth login` signs the account in as MOCK_LOGIN_EMAIL.
 """
 import json
 import os
@@ -48,6 +50,12 @@ def write_agents(agents):
 def main(argv):
     if argv == ["agents", "--json"]:
         print(json.dumps(read_agents()))
+        return 0
+    if argv[:2] == ["auth", "login"]:
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+        data = json.loads(path.read_text()) if path.exists() else {}
+        data["oauthAccount"] = {"emailAddress": os.environ["MOCK_LOGIN_EMAIL"]}
+        path.write_text(json.dumps(data))
         return 0
     settings, resume, printing, model = {}, None, False, None
     i = 0
