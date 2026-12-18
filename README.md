@@ -233,10 +233,24 @@ account, or on the next account where the fallback is free when it is limited he
 with no fallback then stays where it is. An account move after an account-wide limit (for example
 a weekly limit) follows the same order, using the session's own model from its latest reply:
 first an account where that model is free, then the fallback. A move that keeps the model replaces
-a `--model` that names another family, such as one left by an earlier fallback. A session that
-fell back stays on the fallback until you change it with `/model`. A subagent's limit on a model
-that has a fallback is recorded but does not restart the parent, whose own model is a separate
-choice.
+a `--model` that names another family, such as one left by an earlier fallback. A subagent's limit
+on a model that has a fallback is recorded but does not restart the parent, whose own model is a
+separate choice.
+
+A session that fell back does not stay on the fallback. The wrapper notes the model it was moved
+off in `fallbacks.json` and puts the session back on it as soon as an account has that model free
+again, at either of two moments:
+
+- when you launch it again with `claude-rotate --resume <session id>`: the wrapper starts it on
+  an account where the model is free and adds `--model <that model>`;
+- when the session next hits a limit: it moves to an account where its own model is free before
+  any account where only the fallback is.
+
+A session that keeps running without a limit stays on the fallback until one of the two happens;
+the wrapper does not interrupt a working session. `--continue` and a bare `--resume` do not name
+the session, so only the second moment applies to them. The note is dropped when the session
+answers on any model other than the fallback (your own `/model`), when you launch it with
+`--model`, and after 30 days.
 
 **Relaunch.** The original arguments are kept except anything that chooses a conversation
 (`-c`, `--resume`, `--session-id`, `--worktree`, positional prompt, ...), then
@@ -259,6 +273,7 @@ Files:
                   continue_prompt, model_switch_prompt
   state.json      per-account limited_until + the limit message
   usage.json      per-account 5h/7d usage readings from the status line
+  fallbacks.json  per-session: the model a session was moved off when it fell back
   accounts/<n>/   CLAUDE_CONFIG_DIR of each extra account
   runs/           per-launch session and limit evidence while a wrapper is running
   events.jsonl    session start, limit source, selection and resume/skip diagnostics

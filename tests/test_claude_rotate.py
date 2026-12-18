@@ -149,6 +149,68 @@ class Helpers(unittest.TestCase):
         self.assertIsNone(go({"default": fable, "a": fable, "b": fable}, model_switch=False))
         self.assertEqual(go({}, "sonnet"), ("a", None))
 
+    def test_switch_for_returns_a_session_to_its_own_model(self):
+        cfg = {"order": ["default", "a", "b"], "model_fallbacks": {"fable": "claude-opus-5-5"}}
+        for name in ("a", "b"):
+            (self.m.ACCOUNTS / name).mkdir(parents=True, exist_ok=True)
+        far, own = {"limited_until": 10**12}, "claude-fable-5-2"
+        fable, opus = {"models": {"fable": far}}, {"models": {"opus": far}}
+        both = {"models": {"fable": far, "opus": far}}
+        go = lambda state, model=None, **kw: self.m.switch_for(
+            cfg, state, "default", 0, model, current="claude-opus-5-5", own=own, **kw)
+        # An account-wide limit: the next account with Fable free, not just the next one.
+        self.assertEqual(go({"default": far, "a": fable}), ("b", own))
+        # Fable still used up everywhere: the session moves and stays on Opus.
+        self.assertEqual(go({"default": far, "a": fable, "b": fable}), ("a", None))
+        # An Opus limit: back to Fable on this account when it is free here again, else elsewhere.
+        self.assertEqual(go({"default": opus}, "opus"), ("default", own))
+        self.assertEqual(go({"default": both, "a": fable}, "opus"), ("b", own))
+        self.assertEqual(go({"default": both, "a": fable, "b": fable}, "opus"), ("a", None))
+        # A Fable limit on a session noted as moved off Fable: the note is stale, the usual order.
+        self.assertEqual(go({"default": fable}, "fable"), ("a", None))
+        self.assertEqual(go({"default": far, "a": fable}, model_switch=False), ("a", None))
+
+    def test_pick_first_prefers_an_account_with_the_wanted_model_free(self):
+        cfg = {"order": ["default", "a"]}
+        (self.m.ACCOUNTS / "a").mkdir(parents=True, exist_ok=True)
+        far = {"limited_until": 10**12}
+        state = {"default": {"models": {"fable": far}}, "a": {"models": {"opus": far}}}
+        self.assertEqual(self.m.pick_first(cfg, state, 0), "default")
+        self.assertEqual(self.m.pick_first(cfg, state, 0, "fable"), "a")
+        self.assertEqual(self.m.pick_first(cfg, state, 0, "opus"), "default")
+        self.assertEqual(self.m.pick_first(cfg, {"a": far}, 0, "fable"), "default")
+
+    def test_fallback_note_lasts_until_the_session_answers_on_another_model(self):
+        transcript = Path(self.tmp.name) / "noted.jsonl"
+        reply = lambda model, at: json.dumps({
+            "type": "assistant", "timestamp": datetime.fromtimestamp(at, ZoneInfo("UTC")).isoformat(),
+            "message": {"model": model, "content": []}}) + "\n"
+        transcript.write_text(reply("claude-fable-5-2", 900))
+        self.assertIsNone(self.m.fallback_model("noted"))
+        self.m.note_fallback("noted", "claude-fable-5-2", "claude-opus-5-5", str(transcript), 1000)
+        self.assertEqual(self.m.fallback_model("noted"), "claude-fable-5-2")  # no reply since
+        with open(transcript, "a") as f:
+            f.write(reply("claude-opus-5-5", 1100))
+        self.assertEqual(self.m.fallback_model("noted"), "claude-fable-5-2")
+        with open(transcript, "a") as f:
+            f.write(reply("claude-sonnet-5-5", 1200))  # the user's /model
+        self.assertIsNone(self.m.fallback_model("noted"))
+        self.assertNotIn("noted", json.loads(self.m.FALLBACKS.read_text()))
+        # A note is forgotten once it is older than FALLBACK_KEEP_DAYS.
+        self.m.note_fallback("old", "claude-fable-5-2", "claude-opus-5-5", None, 1000)
+        self.m.note_fallback("new", "fable", "claude-opus-5-5", None, 1000 + 31 * 86400)
+        self.assertEqual(list(json.loads(self.m.FALLBACKS.read_text())), ["new"])
+        self.m.drop_fallback("new")
+        self.assertIsNone(self.m.fallback_model("new"))
+
+    def test_resumed_session(self):
+        named = lambda args: self.m.resumed_session(self.m.split_args(args))
+        self.assertEqual(named(["--effort", "high", "--resume", "abc", "-p"]), "abc")
+        self.assertEqual(named(["-r", "abc"]), "abc")
+        self.assertEqual(named(["--resume=abc"]), "abc")
+        self.assertIsNone(named(["--resume", "--model", "opus"]))
+        self.assertIsNone(named(["--continue"]))
+
     def test_stale_model_flag(self):
         stale = lambda args, family: self.m.stale_model_flag(self.m.split_args(args), family)
         self.assertTrue(stale(["--model", "claude-opus-5-5"], "fable"))
@@ -602,6 +664,91 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("--resume", resumed["argv"])
         self.assertEqual([a["kind"] for a in json.loads(agents.read_text())], ["interactive"])
         self.assertNotIn("stopped background session", r.stderr)
+
+    def notes(self):
+        return json.loads((self.home / "fallbacks.json").read_text())
+
+    def fall_back(self):
+        """Run a Fable session that ends on Opus on dev, Fable used up on both accounts; its id."""
+        r = self.rotate(["--model", "claude-fable-5-2"], MOCK_LIMITED="default,dev",
+                        MOCK_LIMIT_TEXT=FABLE_TEXT, MOCK_FREE_MODEL="claude-opus-5-5",
+                        MOCK_REPLY_AS_ASKED="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        last = self.invocations()[-1]
+        self.assertEqual((last["account"], last["argv"][last["argv"].index("--model") + 1]),
+                         ("dev", "claude-opus-5-5"))
+        sid = last["argv"][last["argv"].index("--resume") + 1]
+        self.assertEqual(self.notes()[sid]["model"], "claude-fable-5-2")
+        self.log.unlink()
+        return sid
+
+    def test_resume_returns_a_fallen_back_session_to_its_model(self):
+        sid = self.fall_back()
+        self.rotate(["account", "reset", "dev"])  # Fable is free on dev again, not on default
+        r = self.rotate(["--effort", "high", "--resume", sid], MOCK_REPLY_AS_ASKED="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        inv = self.invocations()
+        self.assertEqual([i["account"] for i in inv], ["dev"])
+        argv = inv[0]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-fable-5-2")
+        self.assertEqual(argv[argv.index("--resume") + 1], sid)
+        self.assertIn("goes back to claude-fable-5-2", r.stderr)
+        self.assertEqual(self.notes(), {})
+        # Back on its own model, a later resume adds nothing.
+        self.log.unlink()
+        self.rotate(["--resume", sid])
+        self.assertNotIn("--model", self.invocations()[0]["argv"])
+
+    def test_resume_stays_on_the_fallback_while_its_model_is_limited_everywhere(self):
+        sid = self.fall_back()
+        r = self.rotate(["--resume", sid])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        inv = self.invocations()
+        self.assertEqual([i["account"] for i in inv], ["default"])
+        self.assertNotIn("--model", inv[0]["argv"])
+        self.assertIn(sid, self.notes())
+
+    def test_resume_with_a_model_flag_keeps_that_model(self):
+        sid = self.fall_back()
+        self.rotate(["account", "reset"])
+        r = self.rotate(["--resume", sid, "--model", "claude-sonnet-5-5"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = self.invocations()[0]["argv"]
+        self.assertEqual(argv.count("--model"), 1)
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
+        self.assertEqual(self.notes(), {})
+
+    def test_resume_after_the_users_own_model_change_adds_nothing(self):
+        sid = self.fall_back()
+        self.rotate(["account", "reset"])
+        transcript = Path(self.tmp.name) / "transcripts" / f"{sid}.jsonl"
+        with open(transcript, "a") as f:  # the user chose Sonnet with /model after the fallback
+            f.write(json.dumps({
+                "type": "assistant", "timestamp": (datetime.now(ZoneInfo("UTC"))
+                                                   + timedelta(seconds=5)).isoformat(),
+                "message": {"model": "claude-sonnet-5-5", "content": []}}) + "\n")
+        r = self.rotate(["--resume", sid])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("--model", self.invocations()[0]["argv"])
+        self.assertEqual(self.notes(), {})
+
+    def test_limit_returns_a_session_on_a_fallback_to_its_model(self):
+        # The session is on Opus after a fallback and the command line does not name it
+        # (--continue), so only its next limit can put it back: here a weekly limit on default.
+        sid = "11111111-2222-3333-4444-555555555555"
+        self.home.mkdir(exist_ok=True)
+        (self.home / "fallbacks.json").write_text(json.dumps({sid: {
+            "model": "claude-fable-5-2", "fallback": "claude-opus-5-5", "at": time.time() - 60,
+            "transcript_path": str(Path(self.tmp.name) / "transcripts" / f"{sid}.jsonl")}}))
+        r = self.rotate([], MOCK_SESSION_ID=sid, MOCK_LIMITED="default",
+                        MOCK_REPLY_MODEL="claude-opus-5-5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        inv = self.invocations()
+        self.assertEqual([i["account"] for i in inv], ["default", "dev"])
+        second = inv[1]["argv"]
+        self.assertEqual(second[second.index("--model") + 1], "claude-fable-5-2")
+        self.assertIn("resumed on another account", second[second.index("--") + 1])
+        self.assertEqual(self.notes(), {})
 
     def test_weekly_limit_moves_fable_session_onto_opus_when_fable_is_limited_there(self):
         self.limit_fable_on_dev()
