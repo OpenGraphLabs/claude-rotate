@@ -19,10 +19,10 @@ resumed elsewhere.
 
 A limit that names one model ("You've reached your Fable limit") is recorded for that model only:
 the account stays usable and new sessions prefer accounts with no model limit. A session that hits
-it is resumed with the model in model_fallbacks (Fable -> Opus 5.5), on the same account unless the
-fallback is limited there too; a model without a fallback moves the session to an account where
-that model is free. An account move switches to the fallback up front when the session's own model
-is limited on the next account. A subagent's limit on
+it keeps its model and moves to the next account where that model is free. Only when no account has
+it free is the session resumed with the model in model_fallbacks (Fable -> Opus 5.5), on the same
+account unless the fallback is limited there too. An account-wide limit follows the same order:
+first an account where the session's own model is free, then the fallback. A subagent's limit on
 a model with a fallback is only recorded, since the parent's own model is unaffected. Such messages
 carry no reset time, so the limit is assumed to last model_cooldown_hours, and it is dropped early
 once a transcript shows that model answering on the account again. Subagent transcripts are scanned
@@ -415,25 +415,26 @@ def pick_next(cfg, state, current, now, model=None):
 
 def switch_for(cfg, state, account, now, model, model_switch=True, current=None):
     """Where a session resumes after a limit: (account, model to switch to or None), or None.
-    A model limit with a fallback switches to it, on this account unless the fallback is limited
-    here too; any other limit moves to the next account where the model is free. When `current`,
-    the session's model, is limited on that account, the move switches to its fallback up front
-    rather than failing there once. Without `model_switch` (a wrapper older than model fallbacks)
-    only account moves are offered."""
-    fallback = model_switch and model and cfg["model_fallbacks"].get(model)
+    `model` is the model the limit names, None for an account-wide limit; `current` is the session's
+    own model. The session keeps its model as long as any other account has it free. Only then does
+    it switch to the model's fallback: after a model limit on this account unless the fallback is
+    limited here too, otherwise on the next account where the fallback is free. Without
+    `model_switch` (a wrapper older than model fallbacks) only account moves are offered."""
+    wanted = model or model_family(current)
+    nxt = pick_next(cfg, state, account, now, wanted)
+    if nxt:
+        return nxt, None
+    fallback = model_switch and wanted and cfg["model_fallbacks"].get(wanted)
     if fallback:
-        model = model_family(fallback)
-        if model_limited_until(state, account, model) <= now:
+        family = model_family(fallback)
+        if model and model_limited_until(state, account, family) <= now:
             return account, fallback
-    nxt = pick_next(cfg, state, account, now, model)
-    if not nxt:
-        return None
-    family = model_family(current)
-    alt = model_switch and not fallback and family and cfg["model_fallbacks"].get(family)
-    if (alt and model_limited_until(state, nxt, family) > now
-            and model_limited_until(state, nxt, model_family(alt)) <= now):
-        return nxt, alt
-    return nxt, fallback or None
+        nxt = pick_next(cfg, state, account, now, family)
+        if nxt:
+            return nxt, fallback
+    # After an account-wide limit any free account is better than stopping here.
+    nxt = None if model else pick_next(cfg, state, account, now)
+    return (nxt, None) if nxt else None
 
 
 def fmt_time(ts):
@@ -467,20 +468,21 @@ def signal_limit(account, run, message, source):
         # Hooks always run this file, but a wrapper started before model fallbacks keeps its old
         # code: asking it to stop for a model switch would end the session instead.
         model_switch = bool(os.environ.get("CLAUDE_ROTATE_MODEL_SWITCH"))
+        session = read_json(session_file, {})
+        current = session_model(session.get("transcript_path"))
 
         def record(state):
             model, until = record_limit(state, account, message, now, cfg)
-            return model, until, switch_for(cfg, state, account, now, model, model_switch)
+            return model, until, switch_for(cfg, state, account, now, model, model_switch, current)
 
         model, until, target = with_state(record)
-        session = read_json(session_file, {})
         log_event(run, account, "limit_detected", source=source, model=model,
                   limited_until=until, session_id=session.get("session_id"),
                   next_account=target and target[0], next_model=target and target[1])
         if not model_switch and model and cfg["model_fallbacks"].get(model):
             log_event(run, account, "old_wrapper", reason="no_model_switch",
                       withheld=cfg["model_fallbacks"][model])
-        if target and target[1] and source == "SubagentStop":
+        if source == "SubagentStop" and model_switch and model and cfg["model_fallbacks"].get(model):
             log_event(run, account, "rotation_skipped", reason="subagent_model_limit")
             return
         evidence = {"account": account, "message": message[:1000], "source": source,
@@ -698,6 +700,13 @@ def resume_parts(parts, session_id, prompt, model=None):
     if model:
         kept.append(("--model", ["--model", model]))
     return kept + [("--resume", ["--resume", session_id]), ("--", ["--", prompt])]
+
+
+def stale_model_flag(parts, family):
+    """True when --model names another family than the session's: an earlier fallback or the user's
+    /model left it behind, and resuming with it would change the model on an account move."""
+    flags = [t[0].split("=", 1)[1] if "=" in t[0] else t[-1] for n, t in parts if n == "--model"]
+    return bool(family and flags and model_family(flags[-1]) != family)
 
 
 class TerminalLimitDetector:
@@ -1015,7 +1024,9 @@ def cmd_run(args):
             # A switch after an account-wide limit is part of the move, so the move's prompt fits.
             prompt = (cfg["model_switch_prompt"].format(model=model.title(), fallback=switch)
                       if switch and model else cfg["continue_prompt"])
-            parts = resume_parts(parts, sid, prompt, switch)
+            family = model or model_family(current)
+            keep = family if not switch and stale_model_flag(parts, family) else None
+            parts = resume_parts(parts, sid, prompt, switch or keep)
         finally:
             for suffix in (".stop", ".session.json", ".limit.json", ".lock"):
                 (RUNS / f"{run}{suffix}").unlink(missing_ok=True)

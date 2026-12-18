@@ -129,18 +129,33 @@ class Helpers(unittest.TestCase):
         self.assertEqual(out, [("-p", ["-p"]), ("--model", ["--model", "claude-opus-5-5"]),
                               ("--resume", ["--resume", "sid"]), ("--", ["--", "go on"])])
 
-    def test_switch_for_uses_fallback_where_it_is_free(self):
-        cfg = {"order": ["default", "a"], "model_fallbacks": {"fable": "claude-opus-5-5"}}
-        (self.m.ACCOUNTS / "a").mkdir(parents=True, exist_ok=True)
-        fable, opus = {"fable": {"limited_until": 10**12}}, {"opus": {"limited_until": 10**12}}
-        state = {"default": {"models": fable}}
-        self.assertEqual(self.m.switch_for(cfg, state, "default", 0, "fable"),
-                         ("default", "claude-opus-5-5"))
-        state = {"default": {"models": {**fable, **opus}}}
-        self.assertEqual(self.m.switch_for(cfg, state, "default", 0, "fable"), ("a", "claude-opus-5-5"))
-        state["a"] = {"models": opus}
-        self.assertIsNone(self.m.switch_for(cfg, state, "default", 0, "fable"))
-        self.assertEqual(self.m.switch_for(cfg, {}, "default", 0, "sonnet"), ("a", None))
+    def test_switch_for_moves_the_model_before_falling_back(self):
+        cfg = {"order": ["default", "a", "b"], "model_fallbacks": {"fable": "claude-opus-5-5"}}
+        for name in ("a", "b"):
+            (self.m.ACCOUNTS / name).mkdir(parents=True, exist_ok=True)
+        far = {"limited_until": 10**12}
+        go = lambda state, model="fable", account="default", **kw: self.m.switch_for(
+            cfg, state, account, 0, model, **kw)
+        fable, both = {"models": {"fable": far}}, {"models": {"fable": far, "opus": far}}
+        self.assertEqual(go({"default": fable}), ("a", None))
+        self.assertEqual(go({"default": fable, "a": fable}), ("b", None))
+        self.assertEqual(go({"default": fable, "a": far}), ("b", None))  # a: account-wide limit
+        self.assertEqual(go({"default": fable, "b": fable}, account="b"), ("a", None))
+        # Every account has used up Fable: only now the fallback, here first.
+        self.assertEqual(go({"default": fable, "a": fable, "b": fable}), ("default", "claude-opus-5-5"))
+        self.assertEqual(go({"default": fable, "a": far, "b": fable}), ("default", "claude-opus-5-5"))
+        self.assertEqual(go({"default": both, "a": both, "b": fable}), ("b", "claude-opus-5-5"))
+        self.assertIsNone(go({"default": both, "a": both, "b": both}))
+        self.assertIsNone(go({"default": fable, "a": fable, "b": fable}, model_switch=False))
+        self.assertEqual(go({}, "sonnet"), ("a", None))
+
+    def test_stale_model_flag(self):
+        stale = lambda args, family: self.m.stale_model_flag(self.m.split_args(args), family)
+        self.assertTrue(stale(["--model", "claude-opus-5-5"], "fable"))
+        self.assertTrue(stale(["--model=opus"], "fable"))
+        self.assertFalse(stale(["--model", "claude-fable-5-2[1m]"], "fable"))
+        self.assertFalse(stale(["-p"], "fable"))
+        self.assertFalse(stale(["--model", "opus"], None))
 
     def test_scan_models_reads_subagent_transcripts(self):
         t = Path(self.tmp.name) / "parent.jsonl"
@@ -226,6 +241,10 @@ class Helpers(unittest.TestCase):
         self.assertEqual(move(None), ("a", None))
         state["a"]["models"]["opus"] = far
         self.assertEqual(move("claude-fable-5-1"), ("a", None))
+        # An account further on that has Fable free comes before switching to Opus.
+        (self.m.ACCOUNTS / "b").mkdir(parents=True, exist_ok=True)
+        cfg["order"].append("b")
+        self.assertEqual(move("claude-fable-5-1"), ("b", None))
 
     def test_session_model_reads_latest_main_reply(self):
         t = Path(self.tmp.name) / "model.jsonl"
@@ -486,7 +505,41 @@ class EndToEnd(unittest.TestCase):
         # Sonnet has no fallback model, so the session moves to an account where Sonnet is free.
         self.assertEqual([i["account"] for i in self.invocations()], ["default", "dev"])
 
+    def test_fable_limit_moves_to_an_account_with_fable_free(self):
+        r = self.rotate(["--model", "fable"], MOCK_LIMITED="default", MOCK_LIMIT_TEXT=FABLE_TEXT,
+                        MOCK_FREE_MODEL="claude-opus-5-5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        inv = self.invocations()
+        self.assertEqual([i["account"] for i in inv], ["default", "dev"])
+        second = inv[1]["argv"]
+        self.assertEqual(second[second.index("--model") + 1], "fable")
+        self.assertIn("resumed on another account", second[second.index("--") + 1])
+
+    def test_fable_limit_on_every_account_ends_on_opus(self):
+        r = self.rotate(["--model", "fable"], MOCK_LIMITED="default,dev", MOCK_LIMIT_TEXT=FABLE_TEXT,
+                        MOCK_FREE_MODEL="claude-opus-5-5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        inv = self.invocations()
+        self.assertEqual([(i["account"], i["argv"][i["argv"].index("--model") + 1]) for i in inv],
+                         [("default", "fable"), ("dev", "fable"), ("dev", "claude-opus-5-5")])
+
+    def test_fable_move_drops_the_opus_flag_of_an_earlier_fallback(self):
+        # The session fell back to Opus, then the user chose Fable again with /model.
+        r = self.rotate(["--model", "claude-opus-5-5"], MOCK_LIMITED="default",
+                        MOCK_LIMIT_TEXT=FABLE_TEXT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        inv = self.invocations()
+        self.assertEqual([i["account"] for i in inv], ["default", "dev"])
+        second = inv[1]["argv"]
+        self.assertEqual(second.count("--model"), 1)
+        self.assertEqual(second[second.index("--model") + 1], "fable")
+
+    def limit_fable_on_dev(self):
+        (self.home / "state.json").write_text(json.dumps(
+            {"dev": {"models": {"fable": {"limited_until": 10**12, "recorded_at": 0}}}}))
+
     def test_fable_limit_resumes_same_account_on_opus(self):
+        self.limit_fable_on_dev()
         r = self.rotate(["--model", "fable"], MOCK_LIMITED="default", MOCK_LIMIT_TEXT=FABLE_TEXT,
                         MOCK_FREE_MODEL="claude-opus-5-5")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -505,6 +558,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("fable", self.state()["default"]["models"])
 
     def test_limit_in_background_session_stops_it_before_resuming(self):
+        self.limit_fable_on_dev()
         agents = Path(self.tmp.name) / "agents.json"
         r = self.rotate(["--model", "fable"], MOCK_LIMITED="default", MOCK_LIMIT_TEXT=FABLE_TEXT,
                         MOCK_FREE_MODEL="claude-opus-5-5", MOCK_AGENTS=str(agents),
@@ -520,6 +574,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("mock finished", r.stdout)
 
     def test_limit_leaves_an_interactive_session_with_the_same_id_running(self):
+        self.limit_fable_on_dev()
         agents = Path(self.tmp.name) / "agents.json"
         r = self.rotate(["--model", "fable"], MOCK_LIMITED="default", MOCK_LIMIT_TEXT=FABLE_TEXT,
                         MOCK_FREE_MODEL="claude-opus-5-5", MOCK_AGENTS=str(agents),
@@ -531,9 +586,7 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("stopped background session", r.stderr)
 
     def test_weekly_limit_moves_fable_session_onto_opus_when_fable_is_limited_there(self):
-        self.home.mkdir(parents=True, exist_ok=True)
-        (self.home / "state.json").write_text(json.dumps(
-            {"dev": {"models": {"fable": {"limited_until": 10**12, "recorded_at": 0}}}}))
+        self.limit_fable_on_dev()
         r = self.rotate([], MOCK_LIMITED="default", MOCK_REPLY_MODEL="claude-fable-5-1")
         self.assertEqual(r.returncode, 0, r.stderr)
         inv = self.invocations()
