@@ -235,6 +235,18 @@ def account_email(name):
     return (read_json(account_json(name), {}).get("oauthAccount") or {}).get("emailAddress")
 
 
+def account_login(name):
+    """(email, organization) an account slot is signed in to, or None. Quota belongs to this pair."""
+    oauth = read_json(account_json(name), {}).get("oauthAccount") or {}
+    return (oauth["emailAddress"], oauth.get("organizationUuid")) if oauth.get("emailAddress") else None
+
+
+def same_login(cfg, name):
+    """The first other account in the rotation signed in to the same login, or None."""
+    login = account_login(name)
+    return next((a for a in cfg["order"] if a != name and login and account_login(a) == login), None)
+
+
 def find_claude():
     if os.environ.get("CLAUDE_ROTATE_CLAUDE_BIN"):
         return os.environ["CLAUDE_ROTATE_CLAUDE_BIN"]
@@ -1058,9 +1070,17 @@ def cmd_login(name, email):
         prepare_account(name)
     info("Sign in as the account to add. If the browser is signed in to a different claude.ai "
          "account, open the login link in a private window.")
+    before = account_login(name)
     code = subprocess.call([find_claude(), "auth", "login", *(["--email", email] if email else [])],
                            env=account_env(name))
     info(f"{name}: {account_email(name) or 'not signed in'}")
+    if account_login(name) != before:  # recorded limits and usage belong to the previous login
+        with_state(lambda state: state.pop(name, None))
+        update_json(USAGE, lambda usage: usage.pop(name, None))
+    twin = same_login(load_config(), name)
+    if twin:
+        info(f"warning: {twin} is signed in to the same account, so {name} adds no quota. Run "
+             f"`claude-rotate account login {name}` again and open the link in a private window.")
     return code
 
 
@@ -1156,6 +1176,9 @@ def cmd_list():
             status = f"limited until {fmt_time(limited_until(state, name))}"
         else:
             status = "available"
+        twin = same_login(cfg, name)
+        if twin:
+            status += f" · same login as {twin}"
         for model in active_models(state, name, now):
             status += f" · {model} limited until {fmt_time(model_limited_until(state, name, model))}"
         print(f"{name:<16} {account_email(name) or 'not signed in':<36} {status}")
