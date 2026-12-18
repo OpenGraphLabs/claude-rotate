@@ -4,7 +4,9 @@
 Reads the --settings hooks the wrapper passes, runs SessionStart, writes a transcript, and when the
 account it runs on is listed in MOCK_LIMITED ends the turn with the usage-limit error (running the
 StopFailure hook, then waiting to be stopped unless --print); a run with `--model MOCK_FREE_MODEL`
-is never limited. Every invocation is appended to MOCK_LOG as one JSON line.
+is never limited. Every invocation is appended to MOCK_LOG as one JSON line. A new session takes
+the id in MOCK_SESSION_ID, as `--continue` picks a session the command line does not name. With
+MOCK_REPLY_AS_ASKED a reply names the model `--model` asked for.
 
 Background sessions live in the JSON list at MOCK_AGENTS: `agents --json` prints it, `stop <id>`
 removes an entry, and `--resume` of a listed background session is refused as Claude Code refuses
@@ -86,7 +88,7 @@ def main(argv):
         print(f"Error: That session is running in the background ({resume[:8]}).", file=sys.stderr)
         return 1
 
-    session_id = resume or str(uuid.uuid4())
+    session_id = resume or os.environ.get("MOCK_SESSION_ID") or str(uuid.uuid4())
     transcript = Path(os.environ["MOCK_TRANSCRIPTS"]) / f"{session_id}.jsonl"
     run_hooks(settings, "SessionStart", {
         "hook_event_name": "SessionStart", "session_id": session_id,
@@ -103,10 +105,12 @@ def main(argv):
                 "message": {"role": "assistant", "model": "claude-opus-5-5",
                             "content": [{"type": "text", "text": os.environ["MOCK_BANNER"]}]},
             }, ensure_ascii=False) + "\n")
-        if os.environ.get("MOCK_REPLY_MODEL"):
+        reply_model = os.environ.get("MOCK_REPLY_MODEL") or (
+            model if os.environ.get("MOCK_REPLY_AS_ASKED") else None)
+        if reply_model:
             f.write(json.dumps({
                 "type": "assistant", "timestamp": datetime.now(timezone.utc).isoformat(),
-                "message": {"role": "assistant", "model": os.environ["MOCK_REPLY_MODEL"],
+                "message": {"role": "assistant", "model": reply_model,
                             "content": [{"type": "text", "text": "earlier reply"}]},
             }) + "\n")
         if limited and not os.environ.get("MOCK_NO_TRANSCRIPT_ERROR"):

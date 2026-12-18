@@ -22,7 +22,10 @@ the account stays usable and new sessions prefer accounts with no model limit. A
 it keeps its model and moves to the next account where that model is free. Only when no account has
 it free is the session resumed with the model in model_fallbacks (Fable -> Opus 5.5), on the same
 account unless the fallback is limited there too. An account-wide limit follows the same order:
-first an account where the session's own model is free, then the fallback. A subagent's limit on
+first an account where the session's own model is free, then the fallback. The wrapper notes the
+model a session was moved off (fallbacks.json): a later `--resume <id>` launch, or the session's next
+limit, puts it back on that model as soon as an account has it free. The note is dropped once the
+session answers on any other model than the fallback, which is your own /model. A subagent's limit on
 a model with a fallback is only recorded, since the parent's own model is unaffected. Such messages
 carry no reset time, so the limit is assumed to last model_cooldown_hours, and it is dropped early
 once a transcript shows that model answering on the account again. Subagent transcripts are scanned
@@ -77,6 +80,7 @@ RUNS = HOME / "runs"
 CONFIG = HOME / "config.json"
 STATE = HOME / "state.json"
 USAGE = HOME / "usage.json"
+FALLBACKS = HOME / "fallbacks.json"
 SELF = os.path.realpath(__file__)
 DEFAULT = "default"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -154,6 +158,8 @@ USAGE_WINDOWS = [("five_hour", "5h"), ("seven_day", "7d")]
 # as Claude Code itself matches them.
 LIMIT_WINDOWS = {"five_hour": ("5-hour limit", "session limit"), "seven_day": ("weekly limit",)}
 BAR_WIDTH = 20
+# A note of the model a session was moved off is forgotten after this long without a new fallback.
+FALLBACK_KEEP_DAYS = 30
 # Flags that choose or create the conversation; the wrapper drops them when it resumes a session.
 SESSION_FLAGS = {
     "-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr",
@@ -402,12 +408,15 @@ def usable(cfg):
     return [a for a in cfg["order"] if a == DEFAULT or (ACCOUNTS / a).is_dir()] or [DEFAULT]
 
 
-def pick_first(cfg, state, now):
+def pick_first(cfg, state, now, model=None):
+    """The account a launch starts on. `model` is a model family the session wants back: an account
+    that has it free comes first."""
     order = usable(cfg)
     free = [a for a in order if limited_until(state, a) <= now]
     if free:
         # Prefer an account where no model is limited, so subagents on that model keep working.
-        return min(free, key=lambda a: bool(active_models(state, a, now)))
+        return min(free, key=lambda a: (bool(model) and model_limited_until(state, a, model) > now,
+                                        bool(active_models(state, a, now))))
     soonest = min(order, key=lambda a: limited_until(state, a))
     info(f"every account is limited; using {soonest}, which resets first "
          f"({fmt_time(limited_until(state, soonest))})")
@@ -425,13 +434,22 @@ def pick_next(cfg, state, current, now, model=None):
     return None
 
 
-def switch_for(cfg, state, account, now, model, model_switch=True, current=None):
+def switch_for(cfg, state, account, now, model, model_switch=True, current=None, own=None):
     """Where a session resumes after a limit: (account, model to switch to or None), or None.
     `model` is the model the limit names, None for an account-wide limit; `current` is the session's
     own model. The session keeps its model as long as any other account has it free. Only then does
     it switch to the model's fallback: after a model limit on this account unless the fallback is
-    limited here too, otherwise on the next account where the fallback is free. Without
-    `model_switch` (a wrapper older than model fallbacks) only account moves are offered."""
+    limited here too, otherwise on the next account where the fallback is free. `own` is the model
+    a session on a fallback was moved off: it goes back to it wherever that model is free again,
+    here after a limit on another model, else on the next account. Without `model_switch` (a wrapper
+    older than model fallbacks) only account moves are offered."""
+    back = model_switch and model_family(own)
+    if back and back != model:
+        if model and model_limited_until(state, account, back) <= now:
+            return account, own
+        nxt = pick_next(cfg, state, account, now, back)
+        if nxt:
+            return nxt, own
     wanted = model or model_family(current)
     nxt = pick_next(cfg, state, account, now, wanted)
     if nxt:
@@ -482,10 +500,13 @@ def signal_limit(account, run, message, source):
         model_switch = bool(os.environ.get("CLAUDE_ROTATE_MODEL_SWITCH"))
         session = read_json(session_file, {})
         current = session_model(session.get("transcript_path"))
+        # Only a wrapper that knows about the note acts on it; an older one would find no target
+        # for the stop this hook asks for, and end the session.
+        own = os.environ.get("CLAUDE_ROTATE_OWN_MODEL") and fallback_model(session.get("session_id"))
 
         def record(state):
             model, until = record_limit(state, account, message, now, cfg)
-            return model, until, switch_for(cfg, state, account, now, model, model_switch, current)
+            return model, until, switch_for(cfg, state, account, now, model, model_switch, current, own)
 
         model, until, target = with_state(record)
         log_event(run, account, "limit_detected", source=source, model=model,
@@ -558,8 +579,9 @@ def limit_message(transcript_path, sidechain=False):
     return None
 
 
-def session_model(transcript_path):
-    """The model of the session's latest reply ("claude-fable-5-1"), or None."""
+def session_model(transcript_path, since=None):
+    """The model of the session's latest reply ("claude-fable-5-1"), or None. With `since`, None
+    unless that reply was made after it."""
     try:
         lines = read_lines(transcript_path)
     except (OSError, TypeError):
@@ -573,7 +595,7 @@ def session_model(transcript_path):
                 and not entry.get("isSidechain") and not entry.get("isApiErrorMessage")):
             model = (entry.get("message") or {}).get("model") or ""
             if model.startswith("claude-"):
-                return model
+                return model if since is None or (entry_time(entry) or 0) > since else None
     return None
 
 
@@ -631,6 +653,46 @@ def note_models(state, account, transcript_path, since, cfg):
     for model, text, at in sorted(limits, key=lambda limit: limit[2]):
         if replied.get(model, 0) <= at:
             record_limit(state, account, text, time.time(), cfg, at=at)
+
+
+# ---------------------------------------------------------------- sessions on a fallback model
+# fallbacks.json: {session id: {"model": the model the session was moved off, "fallback": the model
+# it was resumed with, "at": when, "transcript_path": ...}}. update_json takes the lock with_state
+# takes, so none of these may be called from inside a with_state callback.
+
+def fallback_model(session_id):
+    """The model the wrapper moved this session off ("claude-fable-5-2") while it is still on the
+    fallback, else None. A reply on any other model since then is the user's /model: the note is
+    dropped and the session stays where they put it."""
+    if not session_id or not FALLBACKS.exists():
+        return None
+
+    def read(notes):
+        note = notes.get(session_id)
+        if not note:
+            return None
+        replied = session_model(note.get("transcript_path"), note["at"])
+        if replied and model_family(replied) != model_family(note["fallback"]):
+            del notes[session_id]
+            return None
+        return note["model"]
+
+    return update_json(FALLBACKS, read)
+
+
+def note_fallback(session_id, model, fallback, transcript_path, now):
+    def write(notes):
+        for old in [s for s, n in notes.items() if n.get("at", 0) < now - FALLBACK_KEEP_DAYS * 86400]:
+            del notes[old]
+        notes[session_id] = {"model": model, "fallback": fallback, "at": now,
+                             "transcript_path": transcript_path}
+
+    update_json(FALLBACKS, write)
+
+
+def drop_fallback(session_id):
+    if FALLBACKS.exists():
+        update_json(FALLBACKS, lambda notes: notes.pop(session_id, None))
 
 
 # ---------------------------------------------------------------- running claude
@@ -712,6 +774,15 @@ def resume_parts(parts, session_id, prompt, model=None):
     if model:
         kept.append(("--model", ["--model", model]))
     return kept + [("--resume", ["--resume", session_id]), ("--", ["--", prompt])]
+
+
+def resumed_session(parts):
+    """The session id a launch names with --resume, or None when Claude Code picks the session
+    (--continue, or the picker of a bare --resume)."""
+    for name, tokens in parts:
+        if name in ("-r", "--resume"):
+            return tokens[0].split("=", 1)[1] if "=" in tokens[0] else (tokens[1:] or [None])[0]
+    return None
 
 
 def stale_model_flag(parts, family):
@@ -979,7 +1050,24 @@ def cmd_run(args):
     parts = split_args(args)
     settings = hook_settings(parts)
     printing = any(name in ("-p", "--print") for name, _ in parts)
-    account = with_state(lambda state: pick_first(cfg, state, time.time()))
+    # A resumed session the wrapper left on a fallback goes back to its own model when an account
+    # has it free. A --model on the command line is the user's choice and ends that.
+    resumed, now = resumed_session(parts), time.time()
+    own = fallback_model(resumed)
+    if own and any(name == "--model" for name, _ in parts):
+        drop_fallback(resumed)
+        own = None
+
+    def first(state):
+        account = pick_first(cfg, state, now, model_family(own))
+        return account, bool(own) and limited_until(state, account) <= now and (
+            model_limited_until(state, account, model_family(own)) <= now)
+
+    account, returned = with_state(first)
+    if returned:
+        parts = parts + [("--model", ["--model", own])]
+        drop_fallback(resumed)
+        info(f"session {resumed} goes back to {own}, which is free on {account}")
     prev = cwd = None
     while True:
         # Separate launches so late hooks from the old account cannot stop the new one.
@@ -989,8 +1077,11 @@ def cmd_run(args):
             prepare_account(account, prev)
             env = account_env(account)
             env.update(CLAUDE_ROTATE_ACCOUNT=account, CLAUDE_ROTATE_RUN=run,
-                       CLAUDE_ROTATE_MODEL_SWITCH="1")
+                       CLAUDE_ROTATE_MODEL_SWITCH="1", CLAUDE_ROTATE_OWN_MODEL="1")
             info(f"account {account} ({account_email(account) or 'not signed in'})")
+            if returned:
+                log_event(run, account, "model_returned", session_id=resumed, model=own)
+                returned = False
             started = time.time()
             runner = run_terminal if not printing and sys.stdin.isatty() and sys.stdout.isatty() else run_once
             code, cancelled = runner([claude, *command_line(parts, settings)], env, cwd, stop)
@@ -1006,13 +1097,15 @@ def cmd_run(args):
                 return code
             now = time.time()
             current = session and session_model(session.get("transcript_path"))
+            own = session and fallback_model(session.get("session_id"))
 
             def record(state):
                 if evidence:
                     model, until = evidence["model"], evidence["limited_until"]
                 else:
                     model, until = record_limit(state, account, message, now, cfg)
-                return model, until, switch_for(cfg, state, account, now, model, current=current)
+                return model, until, switch_for(cfg, state, account, now, model, current=current,
+                                                own=own)
 
             model, until, target = with_state(record)
             info(f"{account} hit its {model.title() + ' ' if model else 'usage '}limit "
@@ -1038,6 +1131,13 @@ def cmd_run(args):
                       if switch and model else cfg["continue_prompt"])
             family = model or model_family(current)
             keep = family if not switch and stale_model_flag(parts, family) else None
+            if switch and switch == own:
+                drop_fallback(sid)
+                log_event(run, prev, "model_returned", session_id=sid, model=own)
+            elif switch:
+                # The session's own model as it named it, so the way back asks for the same one.
+                note_fallback(sid, own or (current if model_family(current) == family else family),
+                              switch, session.get("transcript_path"), now)
             parts = resume_parts(parts, sid, prompt, switch or keep)
         finally:
             for suffix in (".stop", ".session.json", ".limit.json", ".lock"):
