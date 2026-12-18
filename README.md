@@ -248,9 +248,9 @@ again, at either of two moments:
 
 A session that keeps running without a limit stays on the fallback until one of the two happens;
 the wrapper does not interrupt a working session. `--continue` and a bare `--resume` do not name
-the session, so only the second moment applies to them. The note is dropped when the session
-answers on any model other than the fallback (your own `/model`), when you launch it with
-`--model`, and after 30 days.
+the session, so only the second moment applies to them. A subagent's limit never sends its parent
+back. The note is dropped when the session answers on any model other than the fallback (its own
+again, or your `/model`), when you launch it with `--model`, and after 30 days.
 
 **Relaunch.** The original arguments are kept except anything that chooses a conversation
 (`-c`, `--resume`, `--session-id`, `--worktree`, positional prompt, ...), then
@@ -276,7 +276,7 @@ Files:
   fallbacks.json  per-session: the model a session was moved off when it fell back
   accounts/<n>/   CLAUDE_CONFIG_DIR of each extra account
   runs/           per-launch session and limit evidence while a wrapper is running
-  events.jsonl    session start, limit source, selection and resume/skip diagnostics
+  events.jsonl    session start, limit source, selection, resume/skip and model-return diagnostics
   hook-errors.log hook exceptions, if any
 ```
 

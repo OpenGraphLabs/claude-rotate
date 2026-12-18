@@ -25,7 +25,8 @@ account unless the fallback is limited there too. An account-wide limit follows 
 first an account where the session's own model is free, then the fallback. The wrapper notes the
 model a session was moved off (fallbacks.json): a later `--resume <id>` launch, or the session's next
 limit, puts it back on that model as soon as an account has it free. The note is dropped once the
-session answers on any other model than the fallback, which is your own /model. A subagent's limit on
+session answers on any other model than the fallback (its own again, or your /model), when --model
+is passed at launch, and after 30 days. A subagent's limit on
 a model with a fallback is only recorded, since the parent's own model is unaffected. Such messages
 carry no reset time, so the limit is assumed to last model_cooldown_hours, and it is dropped early
 once a transcript shows that model answering on the account again. Subagent transcripts are scanned
@@ -158,7 +159,7 @@ USAGE_WINDOWS = [("five_hour", "5h"), ("seven_day", "7d")]
 # as Claude Code itself matches them.
 LIMIT_WINDOWS = {"five_hour": ("5-hour limit", "session limit"), "seven_day": ("weekly limit",)}
 BAR_WIDTH = 20
-# A note of the model a session was moved off is forgotten after this long without a new fallback.
+# A note of the model a session was moved off is forgotten this long after it was written.
 FALLBACK_KEEP_DAYS = 30
 # Flags that choose or create the conversation; the wrapper drops them when it resumes a session.
 SESSION_FLAGS = {
@@ -200,12 +201,12 @@ def save_config(cfg):
     write_json(CONFIG, cfg, mode=0o644)
 
 
-def update_json(path, fn):
+def update_json(path, fn, read=read_json):
     """Read-modify-write a JSON file in HOME under the shared lock; returns fn(data)."""
     HOME.mkdir(parents=True, exist_ok=True)
     with open(HOME / ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        data = read_json(path, {})
+        data = read(path, {})
         result = fn(data)
         write_json(path, data)
         return result
@@ -501,8 +502,10 @@ def signal_limit(account, run, message, source):
         session = read_json(session_file, {})
         current = session_model(session.get("transcript_path"))
         # Only a wrapper that knows about the note acts on it; an older one would find no target
-        # for the stop this hook asks for, and end the session.
-        own = os.environ.get("CLAUDE_ROTATE_OWN_MODEL") and fallback_model(session.get("session_id"))
+        # for the stop this hook asks for, and end the session. A subagent's limit says nothing
+        # about the parent's model, so it never sends the parent back.
+        own = (source != "SubagentStop" and os.environ.get("CLAUDE_ROTATE_OWN_MODEL")
+               and fallback_model(session.get("session_id")))
 
         def record(state):
             model, until = record_limit(state, account, message, now, cfg)
@@ -660,39 +663,53 @@ def note_models(state, account, transcript_path, since, cfg):
 # it was resumed with, "at": when, "transcript_path": ...}}. update_json takes the lock with_state
 # takes, so none of these may be called from inside a with_state callback.
 
+def read_notes(path=FALLBACKS, default=None):
+    """The whole notes of fallbacks.json. A note only steers a session back to its model, so a file
+    that cannot be read, or an entry that is not a note, counts as absent instead of stopping a
+    launch or an account move; the next write leaves them out."""
+    try:
+        data = read_json(path, {})
+    except ValueError:
+        return {}
+    return {s: n for s, n in data.items() if isinstance(n, dict) and n.get("model")
+            and n.get("fallback") and isinstance(n.get("at"), (int, float))
+            } if isinstance(data, dict) else {}
+
+
 def fallback_model(session_id):
     """The model the wrapper moved this session off ("claude-fable-5-2") while it is still on the
-    fallback, else None. A reply on any other model since then is the user's /model: the note is
-    dropped and the session stays where they put it."""
-    if not session_id or not FALLBACKS.exists():
+    fallback, else None. A reply on any other model since then ends that: the session is back on
+    its own model, or the user chose one with /model and it stays where they put it."""
+    note = read_notes().get(session_id) if session_id else None
+    if not note:
         return None
-
-    def read(notes):
-        note = notes.get(session_id)
-        if not note:
-            return None
-        replied = session_model(note.get("transcript_path"), note["at"])
-        if replied and model_family(replied) != model_family(note["fallback"]):
-            del notes[session_id]
-            return None
-        return note["model"]
-
-    return update_json(FALLBACKS, read)
+    # The transcript can be large: it is read here, outside the lock every wrapper waits on.
+    expired = note["at"] < time.time() - FALLBACK_KEEP_DAYS * 86400
+    replied = None if expired else session_model(note.get("transcript_path"), note["at"])
+    if expired or (replied and model_family(replied) != model_family(note["fallback"])):
+        drop_fallback(session_id, note["at"])
+        return None
+    return note["model"]
 
 
 def note_fallback(session_id, model, fallback, transcript_path, now):
     def write(notes):
-        for old in [s for s, n in notes.items() if n.get("at", 0) < now - FALLBACK_KEEP_DAYS * 86400]:
+        for old in [s for s, n in notes.items() if n["at"] < now - FALLBACK_KEEP_DAYS * 86400]:
             del notes[old]
         notes[session_id] = {"model": model, "fallback": fallback, "at": now,
                              "transcript_path": transcript_path}
 
-    update_json(FALLBACKS, write)
+    update_json(FALLBACKS, write, read_notes)
 
 
-def drop_fallback(session_id):
+def drop_fallback(session_id, at=None):
+    """Forget a session's note; with `at`, only the note written then, not one written since."""
+    def drop(notes):
+        if session_id in notes and at in (None, notes[session_id]["at"]):
+            del notes[session_id]
+
     if FALLBACKS.exists():
-        update_json(FALLBACKS, lambda notes: notes.pop(session_id, None))
+        update_json(FALLBACKS, drop, read_notes)
 
 
 # ---------------------------------------------------------------- running claude
@@ -1065,8 +1082,8 @@ def cmd_run(args):
 
     account, returned = with_state(first)
     if returned:
+        # The note stays until the session answers on its model, so a launch that fails loses nothing.
         parts = parts + [("--model", ["--model", own])]
-        drop_fallback(resumed)
         info(f"session {resumed} goes back to {own}, which is free on {account}")
     prev = cwd = None
     while True:
@@ -1097,7 +1114,9 @@ def cmd_run(args):
                 return code
             now = time.time()
             current = session and session_model(session.get("transcript_path"))
-            own = session and fallback_model(session.get("session_id"))
+            # A subagent's limit names the subagent's model and says nothing about the parent's.
+            subagent = bool(evidence) and evidence.get("source") == "SubagentStop"
+            own = session and not subagent and fallback_model(session.get("session_id"))
 
             def record(state):
                 if evidence:
@@ -1129,12 +1148,9 @@ def cmd_run(args):
             # A switch after an account-wide limit is part of the move, so the move's prompt fits.
             prompt = (cfg["model_switch_prompt"].format(model=model.title(), fallback=switch)
                       if switch and model else cfg["continue_prompt"])
-            # A subagent's limit names the subagent's model and says nothing about the parent's.
-            subagent = bool(evidence) and evidence.get("source") == "SubagentStop"
             family = model_family(current) if subagent else model or model_family(current)
             keep = family if not switch and stale_model_flag(parts, family) else None
             if switch and switch == own:
-                drop_fallback(sid)
                 log_event(run, prev, "model_returned", session_id=sid, model=own)
             elif switch:
                 # The session's own model as it named it, so the way back asks for the same one.
