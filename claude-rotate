@@ -1129,7 +1129,9 @@ def cmd_run(args):
             # A switch after an account-wide limit is part of the move, so the move's prompt fits.
             prompt = (cfg["model_switch_prompt"].format(model=model.title(), fallback=switch)
                       if switch and model else cfg["continue_prompt"])
-            family = model or model_family(current)
+            # A subagent's limit names the subagent's model and says nothing about the parent's.
+            subagent = bool(evidence) and evidence.get("source") == "SubagentStop"
+            family = model_family(current) if subagent else model or model_family(current)
             keep = family if not switch and stale_model_flag(parts, family) else None
             if switch and switch == own:
                 drop_fallback(sid)

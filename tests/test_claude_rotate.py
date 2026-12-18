@@ -750,6 +750,20 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("resumed on another account", second[second.index("--") + 1])
         self.assertEqual(self.notes(), {})
 
+    def test_subagent_limit_on_another_model_leaves_the_parents_model_alone(self):
+        # The parent runs Fable; a subagent uses up Opus, which has no fallback. The session
+        # moves to an account with Opus free and the parent stays on the model it was given.
+        opus = "You've reached your Opus limit. Run /usage-credits."
+        r = self.rotate(["--model", "claude-fable-5-2"], MOCK_LIMITED="default",
+                        MOCK_NO_TRANSCRIPT_ERROR="1", MOCK_SUBAGENT_LIMIT="1", MOCK_LIMIT_TEXT=opus,
+                        MOCK_REPLY_AS_ASKED="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        inv = self.invocations()
+        self.assertEqual([i["account"] for i in inv], ["default", "dev"])
+        second = inv[1]["argv"]
+        self.assertEqual(second.count("--model"), 1)
+        self.assertEqual(second[second.index("--model") + 1], "claude-fable-5-2")
+
     def test_weekly_limit_moves_fable_session_onto_opus_when_fable_is_limited_there(self):
         self.limit_fable_on_dev()
         r = self.rotate([], MOCK_LIMITED="default", MOCK_REPLY_MODEL="claude-fable-5-1")
