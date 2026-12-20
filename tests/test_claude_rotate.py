@@ -566,6 +566,32 @@ class Helpers(unittest.TestCase):
         text = "\x1b[2K\x1b[1G⚠ Usage limit reached · limit resets 3:50pm · clau.de/wrap-up"
         self.assertIn("resets 3:50pm", detector.feed(text.encode()))
 
+    def test_merge_into_keeps_every_file_and_the_newer_of_each_pair(self):
+        root = Path(self.tmp.name) / "merge"
+        src, dst, backup = root / "src", root / "dst", root / "backup"
+        for d in (src / "sub", dst / "sub", dst / "kind"):
+            d.mkdir(parents=True)
+        files = {"same": ("x", "x"), "newer_here": ("mine", "theirs"), "older_here": ("mine", "theirs"),
+                 "sub/only_here": ("mine", None)}
+        for rel, (mine, theirs) in files.items():
+            (src / rel).write_text(mine)
+            if theirs is not None:
+                (dst / rel).write_text(theirs)
+        (src / "kind").write_text("a file where the shared side holds a folder")
+        os.utime(src / "newer_here", (2e9, 2e9))
+        os.utime(src / "older_here", (1e9, 1e9))
+        self.assertEqual(self.m.merge_into(src, dst, backup), 3)
+        self.assertFalse(src.exists())
+        self.assertEqual((dst / "same").read_text(), "x")
+        self.assertEqual((dst / "newer_here").read_text(), "mine")
+        self.assertEqual((backup / "newer_here").read_text(), "theirs")
+        self.assertEqual((dst / "older_here").read_text(), "theirs")
+        self.assertEqual((backup / "older_here").read_text(), "mine")
+        self.assertEqual((dst / "sub" / "only_here").read_text(), "mine")
+        self.assertTrue((dst / "kind").is_dir())
+        self.assertEqual((backup / "kind").read_text(), "a file where the shared side holds a folder")
+        self.assertFalse((backup / "same").exists())
+
 
 class EndToEnd(unittest.TestCase):
     def setUp(self):
@@ -667,6 +693,49 @@ class EndToEnd(unittest.TestCase):
         out = self.rotate(["account", "list"]).stdout
         self.assertIn("main@example.com", out)
         self.assertIn("not signed in", out)
+
+    def give_dev_its_own_copies(self):
+        # Both appeared after dev was added: a session on dev wrote its own before the next launch.
+        d = self.home / "accounts" / "dev"
+        (self.shared / "debug").mkdir()
+        (self.shared / "debug" / "log.txt").write_text("default's log")
+        (d / "debug").mkdir()
+        (d / "debug" / "log.txt").write_text("dev's log")
+        (d / "debug" / "dev-only.txt").write_text("dev")
+        os.utime(self.shared / "debug" / "log.txt", (1e9, 1e9))
+        (self.shared / "daemon.lock").write_text("default's daemon")
+        (d / "daemon.lock").write_text("dev's daemon")
+        return d
+
+    def test_an_accounts_own_copy_is_merged_into_the_shared_one_at_launch(self):
+        d = self.give_dev_its_own_copies()
+        r = self.rotate(["-p", "hello"], MOCK_LIMITED="default")
+        self.assertIn("merged dev's separate copy of debug", r.stderr)
+        self.assertTrue((d / "debug").is_symlink())
+        self.assertEqual((self.shared / "debug" / "log.txt").read_text(), "dev's log")
+        self.assertEqual((self.shared / "debug" / "dev-only.txt").read_text(), "dev")
+        [kept] = (self.home / "merged" / "dev").glob("*/debug/log.txt")
+        self.assertEqual(kept.read_text(), "default's log")
+        # Claude Code's daemon files belong to the account's own config dir and stay apart.
+        self.assertFalse((d / "daemon.lock").is_symlink())
+        self.assertEqual((d / "daemon.lock").read_text(), "dev's daemon")
+        events = (self.home / "events.jsonl").read_text()
+        self.assertIn('"merged_copy"', events)
+        r = self.rotate(["-p", "hello"], MOCK_LIMITED="default")
+        self.assertNotIn("separate copy", r.stderr)
+
+    def test_the_status_line_links_what_appeared_in_the_shared_dir_since_launch(self):
+        self.rotate(["account", "add", "spare", "--no-login"])
+        d = self.give_dev_its_own_copies()
+        (self.shared / "new-cache.json").write_text("{}")
+        r = self.rotate(["account", "statusline"], input='{"session_id": "s"}',
+                        CLAUDE_ROTATE_ACCOUNT="dev")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertTrue((d / "new-cache.json").is_symlink())
+        self.assertTrue((d / "debug").is_symlink())
+        self.assertEqual((self.shared / "debug" / "log.txt").read_text(), "dev's log")
+        self.assertFalse((d / "daemon.lock").is_symlink())
+        self.assertFalse((self.home / "accounts" / "spare" / "new-cache.json").exists())
 
     def test_same_login_twice_is_reported_until_the_slot_is_signed_in_again(self):
         r = self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="main@example.com")

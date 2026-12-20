@@ -96,6 +96,7 @@ CONFIG = HOME / "config.json"
 STATE = HOME / "state.json"
 USAGE = HOME / "usage.json"
 LOGINS = HOME / "logins.json"
+MERGED = HOME / "merged"
 FALLBACKS = HOME / "fallbacks.json"
 SELF = os.path.realpath(__file__)
 DEFAULT = "default"
@@ -105,7 +106,7 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 PRIVATE = {
     ".claude.json", ".claude.json.backup", ".credentials.json", "backups", "cache", "statsig",
     "state", "telemetry", "policy-limits.json", "remote-settings.json", "mcp-needs-auth-cache.json",
-    ".last-cleanup", ".last-update-result.json",
+    ".last-cleanup", ".last-update-result.json", "daemon.lock", "daemon.status.json",
 }
 # Session data directories created in the shared dir before linking, so Claude Code never creates
 # an account-local one first (a resumed session needs its transcript and file history).
@@ -396,23 +397,54 @@ def find_claude():
 
 # ---------------------------------------------------------------- account directories
 
-def link_shared(name, warn=True):
+def merge_into(src, dst, backup):
+    """Move src into dst. Where both hold a file that differs, dst keeps the newer one and the
+    older goes to backup. Returns how many files went to backup."""
+    if src.is_dir() and not src.is_symlink() and dst.is_dir() and not dst.is_symlink():
+        kept = sum(merge_into(child, dst / child.name, backup / child.name)
+                   for child in sorted(src.iterdir()))
+        src.rmdir()
+        return kept
+    if not os.path.lexists(dst):
+        os.rename(src, dst)
+        return 0
+    files = all(p.is_file() and not p.is_symlink() for p in (src, dst))
+    if files and src.read_bytes() == dst.read_bytes():
+        src.unlink()
+        return 0
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    if files and src.stat().st_mtime > dst.stat().st_mtime:
+        os.rename(dst, backup)
+        os.rename(src, dst)
+    else:
+        os.rename(src, backup)
+    return 1
+
+
+def link_shared(name, quiet=False):
+    """Link every shared entry into an account's dir. An entry the account holds a copy of, made
+    by a session that ran before the shared one existed, is merged into the shared one first."""
     d = ACCOUNTS / name
     for n in SESSION_DIRS:
         (SHARED / n).mkdir(exist_ok=True)
-    for entry in sorted(SHARED.iterdir()):
-        if entry.name in PRIVATE:
-            continue
-        link = d / entry.name
-        if link.is_symlink():
-            continue
-        if link.exists():
-            if not warn:
+    backup = MERGED / name / time.strftime("%Y%m%d-%H%M%S")
+    with open(HOME / ".link.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for entry in sorted(SHARED.iterdir()):
+            link = d / entry.name
+            if entry.name in PRIVATE or link.is_symlink():
                 continue
-            info(f"{link} is a separate copy, not a link to {entry}; changes there are not shared. "
-                 f"Merge it into {entry} and delete it to share it again.")
-            continue
-        link.symlink_to(entry)
+            try:
+                if os.path.lexists(link):
+                    kept = merge_into(link, entry, backup / entry.name)
+                    log_event(None, name, "merged_copy", entry=entry.name, kept=kept)
+                    if not quiet:
+                        info(f"merged {name}'s separate copy of {entry.name} into {entry}"
+                             + (f"; the older of each differing file is in {backup}" if kept else ""))
+                link.symlink_to(entry)
+            except OSError as e:  # a session wrote meanwhile: the next launch or status line retries
+                if not quiet:
+                    info(f"could not link {link} to {entry}: {e}")
 
 
 def sync_global_config(name, prev):
@@ -435,12 +467,12 @@ def sync_global_config(name, prev):
         write_json(path, data)
 
 
-def prepare_account(name, prev=None, warn=True):
+def prepare_account(name, prev=None):
     if name == DEFAULT:
         return
     if not (ACCOUNTS / name).is_dir():
         die(f"account {name} has no directory {ACCOUNTS / name}; run `claude-rotate account add {name}`")
-    link_shared(name, warn)
+    link_shared(name)
     sync_global_config(name, prev)
 
 
@@ -1418,6 +1450,11 @@ def cmd_statusline():
     payload = json.load(sys.stdin)
     rate_limits = payload.get("rate_limits") or {}
     account, now = os.environ.get("CLAUDE_ROTATE_ACCOUNT"), time.time()
+    if account and account != DEFAULT and NAME_RE.match(account) and (ACCOUNTS / account).is_dir():
+        try:  # link what appeared in the shared dir since launch, before this session makes a copy
+            link_shared(account, quiet=True)
+        except OSError:
+            pass
     account = account and login_owner(account, os.environ.get("CLAUDE_ROTATE_LOGIN"))
     if account and rate_limits:
         login, usage = slot(account)
@@ -1519,7 +1556,7 @@ def refresh_usage(names):
     claude, runs = find_claude(), []
     before = {name: (slot(name)[1] or {}).get("read_at", 0) for name in names}
     for name in names:
-        prepare_account(name, warn=False)  # a launch reports separate copies; a listing need not
+        prepare_account(name)
         runs.append((name, subprocess.Popen(
             [claude, *USAGE_COMMAND], env=account_env(name), cwd=HOME, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))

@@ -223,8 +223,13 @@ remembers the limit for next time.
 a directory `~/.claude-accounts/accounts/<name>` used as `CLAUDE_CONFIG_DIR`. Only the
 account-private entries live there (`.claude.json` with the sign-in reference, backups, caches,
 telemetry); everything else is a symlink into `~/.claude`, so sessions, memory, settings and
-skills are one set. Claude Code stores the OAuth token in the OS keychain under a name derived
-from the config dir, so each directory gets its own login. On every launch the wrapper copies
+skills are one set. Links are made at launch and again from the status line, so an entry that
+first appears in `~/.claude` while a session runs is linked within seconds. If a session got there
+first and wrote its own copy, that copy is merged into the one in `~/.claude`: where both hold a
+file that differs, the newer one stays and the older goes to
+`~/.claude-accounts/merged/<account>/<time>/`. Claude Code stores the OAuth token in the OS
+keychain under a name derived from the config dir, so each directory gets its own login. On every
+launch the wrapper copies
 MCP servers and per-project trust from the main login into the account's `.claude.json`, so a
 resumed session does not stop at the trust dialog.
 
@@ -313,7 +318,8 @@ Files:
   fallbacks.json  per-session: the model a session was moved off when it fell back
   accounts/<n>/   CLAUDE_CONFIG_DIR of each extra account
   runs/           per-launch session and limit evidence while a wrapper is running
-  events.jsonl    session start, limit source, selection, resume/skip and model-return diagnostics
+  events.jsonl    session start, limit source, selection, resume/skip, model-return and merge diagnostics
+  merged/         the older side of each file that differed when an account's copy was merged
   hook-errors.log hook exceptions, if any
 ```
 
