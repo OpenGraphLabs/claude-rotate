@@ -621,6 +621,8 @@ class EndToEnd(unittest.TestCase):
             "CLAUDE_ROTATE_HOME": str(self.home), "CLAUDE_ROTATE_SHARED_DIR": str(self.shared),
             "CLAUDE_ROTATE_CLAUDE_BIN": str(MOCK), "MOCK_LOG": str(self.log),
             "MOCK_TRANSCRIPTS": str(root / "transcripts"), "MOCK_LIMIT_TEXT": limit_text,
+            # A recorded limit has /usage fetched in a detached process; the tests of that turn it on.
+            "CLAUDE_ROTATE_CHECK_LIMITS": "0",
         }
         for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_ROTATE_ACCOUNT", "CLAUDE_ROTATE_RUN"):
             self.env.pop(k, None)  # the tests may themselves run inside a wrapper session
@@ -1207,8 +1209,16 @@ class EndToEnd(unittest.TestCase):
                 "five_hour": {"used_percentage": five_hour, "resets_at": resets},
                 "seven_day": {"used_percentage": 81.4, "resets_at": resets + 86400}}})
 
-        r = self.rotate(["account", "statusline"], input=payload(35), CLAUDE_ROTATE_ACCOUNT="dev")
+        self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="dev@example.com")
+        r = self.rotate(["account", "statusline"], input=payload(35), CLAUDE_ROTATE_ACCOUNT="dev",
+                        CLAUDE_ROTATE_LOGIN="dev@example.com/")
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "5h 35% \u00b7 7d 81%\n", ""))
+        # A session launched by an older wrapper, or a background one, carries no trusted stamp: it
+        # may run on another login than its slot's, so its numbers are printed but not recorded.
+        for stamp in ({}, {"CLAUDE_ROTATE_LOGIN": "dev@example.com/", "CLAUDE_CODE_SESSION_KIND": "bg"}):
+            r = self.rotate(["account", "statusline"], input=payload(77), CLAUDE_ROTATE_ACCOUNT="dev",
+                            **stamp)
+            self.assertEqual(r.stdout, "5h 77% \u00b7 7d 81%\n")
         # Plain `command claude` sets no CLAUDE_ROTATE_ACCOUNT: printed, not recorded.
         r = self.rotate(["account", "statusline"], input=payload(99))
         self.assertEqual(r.stdout, "5h 99% \u00b7 7d 81%\n")
@@ -1274,7 +1284,8 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("  64%  resets", out)
         self.assertNotIn("95%", out)
         self.assertNotIn("96%", out)
-        self.rotate(["account", "statusline"], input=payload(66, resets), CLAUDE_ROTATE_ACCOUNT="default")
+        self.rotate(["account", "statusline"], input=payload(66, resets), CLAUDE_ROTATE_ACCOUNT="default",
+                    CLAUDE_ROTATE_LOGIN="main@example.com/")
         stored = json.loads((self.home / "usage.json").read_text())["default"]
         self.assertEqual(stored["login"], "main@example.com/")
         self.assertEqual(stored["seven_day"]["used_percentage"], 66)
@@ -1341,6 +1352,73 @@ class EndToEnd(unittest.TestCase):
         self.rotate(["account", "statusline"], input=payload, CLAUDE_ROTATE_ACCOUNT="default",
                     CLAUDE_ROTATE_LOGIN="main@example.com/")
         self.assertIn("default", json.loads((self.home / "usage.json").read_text()))
+
+    def test_a_background_session_leaves_the_wrapper_alone(self):
+        def hook(event, session, **extra):
+            payload = {"hook_event_name": event, "session_id": session, "transcript_path": "",
+                       "cwd": str(self.cwd), **extra}
+            return self.rotate(["__hook"], input=json.dumps(payload), CLAUDE_ROTATE_ACCOUNT="default",
+                               CLAUDE_ROTATE_RUN="r1", CLAUDE_ROTATE_LOGIN="main@example.com/",
+                               CLAUDE_ROTATE_CHECK_LIMITS="1", MOCK_USAGE=self.usage_answer(100)[1],
+                               **({"CLAUDE_CODE_SESSION_KIND": "bg"} if session == "bg" else {}))
+
+        hook("SessionStart", "terminal")
+        # Its environment, run id included, is that of whichever session started the daemon.
+        hook("SessionStart", "bg")
+        runs = self.home / "runs"
+        self.assertEqual(json.loads((runs / "r1.session.json").read_text())["session_id"], "terminal")
+        hook("StopFailure", "bg", error="rate_limit", last_assistant_message=FABLE_TEXT)
+        self.assertIn("fable", self.state()["default"]["models"])
+        self.assertFalse((runs / "r1.stop").exists())
+        self.assertFalse((runs / "r1.limit.json").exists())
+        events = [json.loads(l) for l in (self.home / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["event"] for e in events if e.get("run") == "r1"],
+                         ["session_started", "background_session_started", "limit_detected"])
+        self.assertTrue([e for e in events if e["event"] == "limit_detected"][0]["background"])
+        # The limit it recorded is checked against /usage, which confirms it here.
+        deadline = time.monotonic() + 20
+        while '"limits_checked"' not in (self.home / "events.jsonl").read_text():
+            self.assertLess(time.monotonic(), deadline, "the limit was not checked")
+            time.sleep(0.2)
+        self.assertIn("fable", self.state()["default"]["models"])
+
+    def weekly_limit(self, at):
+        until = int(at) + 86400
+        return {"message": "You've hit your weekly limit · resets Dec 22 at 10am (Asia/Seoul)",
+                "recorded_at": at, "limited_until": until}
+
+    def test_a_limit_usage_disproves_is_dropped(self):
+        # A session that kept another login's credentials reported that login's weekly limit.
+        _, usage = self.usage_answer(66, fable=100)
+        (self.home / "state.json").write_text(json.dumps({"default": self.weekly_limit(time.time())}))
+        self.assertEqual(self.rotate(["__verify", "default"], MOCK_USAGE=usage).returncode, 0)
+        state = self.state()["default"]
+        self.assertNotIn("limited_until", state)
+        self.assertIn("fable", state["models"])  # /usage shows that one full: it stays
+        events = [json.loads(l) for l in (self.home / "events.jsonl").read_text().splitlines()]
+        checked = [e for e in events if e["event"] == "limits_checked"]
+        self.assertEqual((checked[-1]["limited_until"], checked[-1]["models"]), (None, ["fable"]))
+        # A limit /usage confirms stays.
+        _, usage = self.usage_answer(100)
+        (self.home / "state.json").write_text(json.dumps({"default": self.weekly_limit(time.time())}))
+        self.rotate(["__verify", "default"], MOCK_USAGE=usage)
+        self.assertGreater(self.state()["default"]["limited_until"], time.time())
+
+    def test_the_status_line_has_an_unchecked_limit_checked(self):
+        _, usage = self.usage_answer(66)
+        (self.home / "state.json").write_text(json.dumps({"default": self.weekly_limit(time.time())}))
+        for _ in range(2):  # once per account until the answer is due again
+            r = self.rotate(["account", "statusline"], input='{"session_id": "s"}', MOCK_USAGE=usage,
+                            CLAUDE_ROTATE_ACCOUNT="default", CLAUDE_ROTATE_RUN="r1",
+                            CLAUDE_CODE_SESSION_KIND="bg", CLAUDE_ROTATE_CHECK_LIMITS="1")
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        deadline = time.monotonic() + 20
+        while "limited_until" in self.state().get("default", {}):
+            self.assertLess(time.monotonic(), deadline, "the detached check did not drop the limit")
+            time.sleep(0.2)
+        asked = [i for i in self.invocations() if i["argv"][:2] == ["-p", "/usage"]]
+        self.assertEqual(len(asked), 1)
+        self.assertIsNone(asked[0]["run"])  # the calling session's variables stay behind
 
     def test_list_says_when_claude_code_saved_no_usage_answer(self):
         r = self.rotate(["account", "list"])  # MOCK_USAGE has no answer for main@example.com

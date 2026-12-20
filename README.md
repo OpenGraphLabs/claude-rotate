@@ -174,6 +174,14 @@ The `/usage` answer also updates the recorded limits, so the wrapper starts new 
 account where the model is free without hitting the limit first: a model or window at 100 % is
 limited until it resets, and an answer with room left ends a limit recorded before it.
 
+**Every recorded limit is checked.** When a limit is recorded after an account's last `/usage`
+answer, the hook that recorded it, or the next status line of any session, has Claude Code fetch a
+new answer for that account in a detached process (about 15 s, once per account every ten minutes).
+A limit the answer disproves is dropped. That covers a session reporting a limit for a login its
+slot no longer holds, whichever way it got there: a session started before the slot signed in
+again, one launched by an older wrapper, or a background session. `CLAUDE_ROTATE_CHECK_LIMITS=0`
+turns the check off; each check is logged as `limits_checked` in `events.jsonl`.
+
 What the bars mean:
 
 - A status-line reading belongs to the account in `CLAUDE_ROTATE_ACCOUNT`, which the wrapper sets
@@ -193,8 +201,8 @@ What the bars mean:
 - A session started before its slot signed in to another account keeps reporting the old
   account; its readings are filed under that account (see [Quick start](#quick-start)). As a second
   check, while the slot's `/usage` answer names a running window, a status-line reading of another
-  window is dropped. Sessions started by a wrapper older than this check carry no account stamp,
-  and only this second check covers them.
+  window is dropped. A session with no trusted account stamp (started by an older wrapper, or run
+  in the background) may be on any login, so its readings are not recorded at all.
 - When Claude Code saves no new `/usage` answer, `account list` says so; if that keeps happening, a
   Claude Code release has changed how it keeps `/usage` and claude-rotate needs updating.
 - Bars turn yellow at 70 % and red at 90 % on a terminal; set `NO_COLOR` to turn colour off.
@@ -295,11 +303,15 @@ again, or your `/model`), when you launch it with `--model`, and after 30 days.
 **Relaunch.** The original arguments are kept except anything that chooses a conversation
 (`-c`, `--resume`, `--session-id`, `--worktree`, positional prompt, ...), then
 `--resume <session> -- <continue_prompt>` is appended.
-A session moved to the background (`claude --bg`, or sent there from the terminal) keeps the
-wrapper's hooks, so its limit stops the wrapper's own `claude` while the background process keeps
-the conversation, and Claude Code refuses to resume a session that is still running. The wrapper
-therefore stops that background session first (`claude agents --json`, then `claude stop <id>`)
-and resumes it in its own terminal.
+A session Claude Code runs in the background (`claude --bg`, or sent there from the terminal) is
+not the wrapper's: Claude Code marks it `CLAUDE_CODE_SESSION_KIND=bg` and starts it from the
+account's background daemon, whose environment, claude-rotate's run id included, is that of
+whichever session started the daemon. Its hooks therefore record the limits it hits (checked
+against `/usage` like any other) and never stop a wrapper or change which session a wrapper
+resumes. A limited background session waits, as it would without claude-rotate; attach to it with
+`claude attach <id>`, or resume it in a new wrapper. If the session a wrapper resumes is still
+running in the background, the wrapper stops it first (`claude agents --json`, then
+`claude stop <id>`), since Claude Code refuses to resume a running session.
 The resumed session is the parent, not the subagent that hit a limit. Interrupted background
 work may need to be restarted by that parent; rotation does not preserve live child processes.
 Every account launch gets a different run id so a late hook cannot stop the new account's run.
@@ -318,13 +330,16 @@ Files:
   fallbacks.json  per-session: the model a session was moved off when it fell back
   accounts/<n>/   CLAUDE_CONFIG_DIR of each extra account
   runs/           per-launch session and limit evidence while a wrapper is running
-  events.jsonl    session start, limit source, selection, resume/skip, model-return and merge diagnostics
+  events.jsonl    session start, limit source, selection, resume/skip, model-return, merge and
+                  limit-check diagnostics
+  verify/         when each account's limits were last sent to /usage for a check
   merged/         the older side of each file that differed when an account's copy was merged
   hook-errors.log hook exceptions, if any
 ```
 
 Environment variables: `CLAUDE_ROTATE_HOME` (default `~/.claude-accounts`),
-`CLAUDE_ROTATE_SHARED_DIR` (default `~/.claude`), `CLAUDE_ROTATE_CLAUDE_BIN`.
+`CLAUDE_ROTATE_SHARED_DIR` (default `~/.claude`), `CLAUDE_ROTATE_CLAUDE_BIN`,
+`CLAUDE_ROTATE_CHECK_LIMITS` (`0`: do not check recorded limits against `/usage`).
 
 ## Limits
 
@@ -337,11 +352,13 @@ Environment variables: `CLAUDE_ROTATE_HOME` (default `~/.claude-accounts`),
 - Detection diagnostics do not contain prompts or captured terminal output. The PTY detector
   keeps only a bounded in-memory text tail; it does not save a terminal recording.
 - Not tested on Windows (uses `fcntl` and POSIX signals).
-- Per-model usage depends on undocumented Claude Code behaviour: `claude -p /usage` answering
-  without a model call and saving `cachedUsageUtilization` in `.claude.json` (seen in 2.1.353).
-  `account list` reports when no new answer was saved.
+- Per-model usage and the limit check depend on undocumented Claude Code behaviour:
+  `claude -p /usage` answering without a model call and saving `cachedUsageUtilization` in
+  `.claude.json` (seen in 2.1.353). `account list` reports when no new answer was saved; until one
+  is, recorded limits stand until they end, as they did before the check.
 - Claude Code may also pick up a slot's new sign-in inside a running session. If it does, the
-  launch stamp names the old account; the `/usage` window check then drops those readings.
+  launch stamp names the old account; the `/usage` window check drops those readings, and the limit
+  check drops a limit filed under the wrong account.
 
 ## Development
 
