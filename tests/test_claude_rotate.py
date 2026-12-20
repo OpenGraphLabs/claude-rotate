@@ -444,6 +444,102 @@ class Helpers(unittest.TestCase):
         self.assertTrue(lines[2].startswith("fable  " + "█" * 20 + "  100%  resets "), lines[2])
         self.assertIn("limit hit", lines[2])
 
+    def test_cached_usage_reads_the_answer_for_the_signed_in_login(self):
+        at = "2026-12-21T17:00:00+00:00"
+        resets = datetime(2026, 12, 21, 17, tzinfo=ZoneInfo("UTC")).timestamp()
+        data = {"oauthAccount": {"emailAddress": "a@x", "accountUuid": "u1"},
+                "cachedUsageUtilization": {"fetchedAtMs": 1797769941000, "accountUuid": "u1",
+                                           "utilization": {
+            "five_hour": None, "seven_day": {"utilization": 64, "resets_at": at},
+            "limits": [{"kind": "weekly_all", "percent": 64, "resets_at": at, "scope": None},
+                       {"kind": "weekly_scoped", "percent": 100, "resets_at": at, "scope_key": "fable",
+                        "scope": {"model": {"id": None, "display_name": "Fable"}}}]}}}
+        self.assertEqual(self.m.cached_usage(data), {
+            "read_at": 1797769941, "windows": {"seven_day": {"used_percentage": 64, "resets_at": resets}},
+            "models": {"fable": {"used_percentage": 100, "resets_at": resets}}})
+        # The answer the slot's previous login left behind is not this login's.
+        data["oauthAccount"]["accountUuid"] = "u2"
+        self.assertIsNone(self.m.cached_usage(data))
+        self.assertIsNone(self.m.cached_usage({"oauthAccount": {"accountUuid": "u1"}}))
+
+    def test_keep_login_drops_what_another_login_recorded(self):
+        data = {"a": {"models": {}}, "b": {"login": "old/", "x": 1}, "c": {"login": "c/"}}
+        for name, login in (("a", "a/"), ("b", "new/"), ("c", None)):
+            self.m.keep_login(data, name, login)
+        # Untagged entries are the current login's; a slot whose login is unknown keeps its entry.
+        self.assertEqual(data, {"a": {"models": {}, "login": "a/"}, "c": {"login": "c/"}})
+
+    def test_usage_lines_show_model_usage_from_the_usage_answer(self):
+        usage = {"read_at": 90, "windows": {"seven_day": {"used_percentage": 64, "resets_at": 500}},
+                 "models": {"fable": {"used_percentage": 40, "resets_at": 500}}}
+        lines = self.m.usage_lines({}, None, 100, usage)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[1].startswith("7d     " + "█" * 13 + "░" * 7 + "   64%  resets "), lines)
+        self.assertIn("· read ", lines[1])
+        self.assertTrue(lines[2].startswith("fable  " + "█" * 8 + "░" * 12 + "   40%  resets "), lines)
+        # A Fable limit hit after the answer fills the bar; once the answer's window is over, the
+        # model keeps an empty bar.
+        limit = {"models": {"fable": {"limited_until": 400, "recorded_at": 95}}}
+        self.assertIn("100%  resets", self.m.usage_lines({}, limit, 100, usage)[2])
+        self.assertEqual(self.m.usage_lines({}, None, 600, usage)[2], "fable  " + "░" * 20 + "    0%")
+        # An account at its weekly limit stays full while a session reports an older, lower number.
+        weekly = {"message": LIMIT_TEXT, "limited_until": 500, "recorded_at": 80}
+        lines = self.m.usage_lines({"seven_day": {"used_percentage": 98, "resets_at": 500,
+                                                  "read_at": 99}}, weekly, 100)
+        self.assertIn("100%  resets", lines[1])
+        self.assertIn("limit hit", lines[1])
+
+    def test_window_reading_leaves_out_another_logins_window(self):
+        answer = {"used_percentage": 64, "resets_at": 500, "read_at": 90}
+        theirs = {"used_percentage": 95, "resets_at": 800, "read_at": 95}
+        same = {"used_percentage": 66, "resets_at": 500, "read_at": 95}
+        self.assertEqual(self.m.window_reading(theirs, answer, 100), answer)
+        self.assertEqual(self.m.window_reading(same, answer, 100), same)
+        self.assertEqual(self.m.window_reading({**same, "used_percentage": 60}, answer, 100), answer)
+        self.assertEqual(self.m.window_reading(theirs, None, 100), theirs)
+        # The answer's window has reset since: the statusLine reading of the new window counts.
+        self.assertEqual(self.m.window_reading(theirs, answer, 600), theirs)
+
+    def test_merge_usage_drops_readings_of_another_login(self):
+        usage = {"windows": {"seven_day": {"used_percentage": 64, "resets_at": 5000}}}
+        windows = {"seven_day": {"used_percentage": 95, "resets_at": 9000, "read_at": 1}}
+        # A session still on the slot's previous login reports that login's week.
+        self.m.merge_usage(windows, {"seven_day": {"used_percentage": 96, "resets_at": 9000}}, 10, usage)
+        self.assertEqual(windows["seven_day"]["used_percentage"], 95)
+        self.m.merge_usage(windows, {"seven_day": {"used_percentage": 65, "resets_at": 5000}}, 11, usage)
+        self.assertEqual(windows, {"seven_day": {"used_percentage": 65, "resets_at": 5000, "read_at": 11}})
+
+    def test_sync_limits_applies_each_usage_answer_once(self):
+        def answer(at, fable, weekly=50):
+            return {"read_at": at, "windows": {"seven_day": {"used_percentage": weekly, "resets_at": 5000}},
+                    "models": {"fable": {"used_percentage": fable, "resets_at": 5000}}}
+
+        state = {}
+        self.m.sync_limits(state, "a", "a/", answer(100, 100))
+        self.assertEqual(state["a"]["login"], "a/")
+        self.assertEqual(state["a"]["models"]["fable"]["limited_until"], 5000)
+        # A transcript showed Fable answering since: the same answer does not bring the limit back.
+        del state["a"]["models"]
+        self.m.sync_limits(state, "a", "a/", answer(100, 100))
+        self.assertNotIn("models", state["a"])
+        # A newer answer with room left ends a limit recorded before it, not one recorded after it.
+        state["a"]["models"] = {"fable": {"limited_until": 9000, "recorded_at": 150}}
+        self.m.sync_limits(state, "a", "a/", answer(200, 40))
+        self.assertNotIn("models", state["a"])
+        state["a"]["models"] = {"fable": {"limited_until": 9000, "recorded_at": 350}}
+        self.m.sync_limits(state, "a", "a/", answer(300, 40))
+        self.assertIn("fable", state["a"]["models"])
+        # A full window limits the account until it resets; room left ends a weekly limit recorded
+        # earlier, but not a limit that names no window.
+        self.m.sync_limits(state, "a", "a/", answer(400, 40, weekly=100))
+        self.assertEqual(state["a"]["limited_until"], 5000)
+        self.assertEqual(self.m.limit_window(state["a"], 450), "seven_day")
+        self.m.sync_limits(state, "a", "a/", answer(500, 40))
+        self.assertNotIn("limited_until", state["a"])
+        state["a"].update(message="Rate limit reached", recorded_at=550, limited_until=4000)
+        self.m.sync_limits(state, "a", "a/", answer(600, 40))
+        self.assertEqual(state["a"]["limited_until"], 4000)
+
     def test_banner_across_utf8_and_ansi_boundaries(self):
         detector = self.m.TerminalLimitDetector()
         found = [message for byte in BANNER.encode()
@@ -481,7 +577,8 @@ class EndToEnd(unittest.TestCase):
         (self.shared / "settings.json").write_text("{}")
         (self.shared / "CLAUDE.md").write_text("shared instructions\n")
         (self.shared / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "main@example.com"}, "theme": "dark",
+            "oauthAccount": {"emailAddress": "main@example.com", "accountUuid": "uuid-main"},
+            "theme": "dark",
             "hasCompletedOnboarding": True,
             "projects": {str(self.cwd): {"hasTrustDialogAccepted": True, "allowedTools": ["Bash"]}},
             "mcpServers": {"x": {"command": "x"}},
@@ -575,10 +672,11 @@ class EndToEnd(unittest.TestCase):
         r = self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="main@example.com")
         self.assertIn("default is signed in to the same account", r.stderr)
         self.assertIn("same login as default", self.rotate(["account", "list"]).stdout)
-        limits = {a: {"models": {"fable": {"limited_until": 10**12, "recorded_at": 0}}}
+        until = int(time.time()) + 86400
+        limits = {a: {"models": {"fable": {"limited_until": until, "recorded_at": 0}}}
                   for a in ("default", "dev")}
         (self.home / "state.json").write_text(json.dumps(limits))
-        reading = {"seven_day": {"used_percentage": 51, "resets_at": 10**12, "read_at": 0}}
+        reading = {"seven_day": {"used_percentage": 51, "resets_at": until, "read_at": 0}}
         (self.home / "usage.json").write_text(json.dumps({"default": reading, "dev": reading}))
         # Signing in to the same account again changes nothing; another account starts clean.
         self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="main@example.com")
@@ -1058,6 +1156,126 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(lines[3].startswith("dev "), lines)
         self.assertTrue(lines[4].startswith(f"{indent}5h  {'█' * 7}{'░' * 13}   35%"), lines)
         self.assertTrue(lines[5].startswith(f"{indent}7d  {'█' * 16}{'░' * 4}   81%"), lines)
+
+    def usage_answer(self, weekly, fable=None, hours=48):
+        resets = (datetime.now(ZoneInfo("UTC")) + timedelta(hours=hours)).replace(
+            minute=0, second=0, microsecond=0)
+        limits = [] if fable is None else [{"kind": "weekly_scoped", "percent": fable,
+                                            "resets_at": resets.isoformat(), "scope_key": "fable"}]
+        return resets.timestamp(), json.dumps({"main@example.com": {
+            "five_hour": None, "seven_day": {"utilization": weekly, "resets_at": resets.isoformat()},
+            "limits": limits}})
+
+    def test_list_asks_claude_code_for_usage_and_shows_model_bars(self):
+        _, usage = self.usage_answer(64, fable=100)
+        r = self.rotate(["account", "list"], MOCK_USAGE=usage)
+        self.assertIn("asking Claude Code for the usage of default", r.stderr)
+        # dev is not signed in, so only default is asked.
+        self.assertEqual([(i["argv"][:2], str(Path(i["cwd"]).resolve())) for i in self.invocations()],
+                         [(["-p", "/usage"], str(self.home.resolve()))])
+        lines = r.stdout.splitlines()
+        self.assertIn("available · fable limited until", lines[0])
+        self.assertTrue(lines[2].lstrip().startswith("7d     " + "█" * 13 + "░" * 7 + "   64%"), lines)
+        self.assertTrue(lines[3].lstrip().startswith("fable  " + "█" * 20 + "  100%  resets "), lines)
+        self.assertIn("· read ", lines[3])
+        # The answer is fresh, so a second list does not ask again; --cached never asks.
+        self.rotate(["account", "list"], MOCK_USAGE=usage)
+        self.rotate(["account", "list", "--cached"])
+        self.assertEqual(len(self.invocations()), 1)
+        # New sessions start on an account with Fable free.
+        self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="dev@example.com")
+        self.log.unlink()
+        self.rotate(["-p", "x"])
+        self.assertEqual([i["account"] for i in self.invocations()], ["dev"])
+
+    def test_statusline_drops_readings_of_the_slots_previous_login(self):
+        resets, usage = self.usage_answer(64)
+        self.rotate(["account", "list"], MOCK_USAGE=usage)
+        # A reading that a session started before the slot signed in again took for the old login
+        # (untagged: written before logins were recorded).
+        (self.home / "usage.json").write_text(json.dumps({"default": {"seven_day": {
+            "used_percentage": 95, "resets_at": resets + 8 * 3600, "read_at": time.time()}}}))
+
+        def payload(pct, at):
+            return json.dumps({"rate_limits": {"seven_day": {"used_percentage": pct, "resets_at": at}}})
+
+        self.rotate(["account", "statusline"], input=payload(96, resets + 8 * 3600),
+                    CLAUDE_ROTATE_ACCOUNT="default")
+        out = self.rotate(["account", "list", "--cached"]).stdout
+        self.assertIn("  64%  resets", out)
+        self.assertNotIn("95%", out)
+        self.assertNotIn("96%", out)
+        self.rotate(["account", "statusline"], input=payload(66, resets), CLAUDE_ROTATE_ACCOUNT="default")
+        stored = json.loads((self.home / "usage.json").read_text())["default"]
+        self.assertEqual(stored["login"], "main@example.com/")
+        self.assertEqual(stored["seven_day"]["used_percentage"], 66)
+        self.assertIn("  66%  resets", self.rotate(["account", "list", "--cached"]).stdout)
+
+    def test_limits_of_a_slots_previous_login_are_dropped(self):
+        until = int(time.time()) + 86400
+        limits = {"default": {"models": {"fable": {"limited_until": until, "recorded_at": 0}}}}
+        (self.home / "state.json").write_text(json.dumps(limits))
+        self.assertIn("fable limited", self.rotate(["account", "list", "--cached"]).stdout)
+        self.assertEqual(self.state()["default"]["login"], "main@example.com/")
+        # /login inside a session signs the slot it runs on in to another account.
+        cfg = json.loads((self.shared / ".claude.json").read_text())
+        cfg["oauthAccount"] = {"emailAddress": "other@example.com", "accountUuid": "uuid-other"}
+        (self.shared / ".claude.json").write_text(json.dumps(cfg))
+        self.assertNotIn("fable", self.rotate(["account", "list", "--cached"]).stdout)
+        self.assertNotIn("default", self.state())
+
+    def sign_in_default(self, email):
+        """What /login inside a session does to the slot it runs on."""
+        cfg = json.loads((self.shared / ".claude.json").read_text())
+        cfg["oauthAccount"] = {"emailAddress": email, "accountUuid": f"uuid-{email}"}
+        (self.shared / ".claude.json").write_text(json.dumps(cfg))
+
+    def test_launch_warns_when_a_slot_was_signed_in_to_another_account(self):
+        r = self.rotate(["-p", "x"])
+        self.assertNotIn("warning", r.stderr)
+        self.assertEqual(self.invocations()[0]["login"], "main@example.com/")
+        self.sign_in_default("other@example.com")
+        r = self.rotate(["-p", "x"])
+        self.assertIn("warning: default is signed in to other@example.com, not main@example.com",
+                      r.stderr)
+        self.assertEqual(self.invocations()[1]["login"], "other@example.com/")
+        r = self.rotate(["account", "list", "--cached"])
+        self.assertIn("available · was main@example.com", r.stdout)
+        self.assertIn("claude-rotate account login default", r.stderr)
+        # Signing the slot in through claude-rotate settles which account it holds.
+        self.rotate(["account", "login", "default"], MOCK_LOGIN_EMAIL="other@example.com")
+        r = self.rotate(["account", "list", "--cached"])
+        self.assertNotIn("was main", r.stdout)
+        self.assertNotIn("warning", r.stderr)
+
+    def test_a_session_reports_for_the_login_it_was_launched_with(self):
+        self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="dev@example.com")
+        resets = int(time.time()) + 3600
+        payload = json.dumps({"rate_limits": {"seven_day": {"used_percentage": 42, "resets_at": resets}}})
+        # A session launched on default while default held dev's login: its numbers are dev's.
+        self.rotate(["account", "statusline"], input=payload, CLAUDE_ROTATE_ACCOUNT="default",
+                    CLAUDE_ROTATE_LOGIN="dev@example.com/")
+        self.rotate(["account", "statusline"], input=payload, CLAUDE_ROTATE_ACCOUNT="default",
+                    CLAUDE_ROTATE_LOGIN="gone@example.com/")
+        usage = json.loads((self.home / "usage.json").read_text())
+        self.assertEqual(sorted(usage), ["dev"])
+        self.assertEqual(usage["dev"]["seven_day"]["used_percentage"], 42)
+        # So is a limit it hits.
+        hook = json.dumps({"hook_event_name": "StopFailure", "error": "rate_limit",
+                           "last_assistant_message": FABLE_TEXT})
+        self.rotate(["__hook"], input=hook, CLAUDE_ROTATE_ACCOUNT="default", CLAUDE_ROTATE_RUN="r1",
+                    CLAUDE_ROTATE_LOGIN="dev@example.com/")
+        state = self.state()
+        self.assertIn("fable", state["dev"]["models"])
+        self.assertNotIn("models", state.get("default", {}))
+        # A session on the slot's current login reports for the slot, as before.
+        self.rotate(["account", "statusline"], input=payload, CLAUDE_ROTATE_ACCOUNT="default",
+                    CLAUDE_ROTATE_LOGIN="main@example.com/")
+        self.assertIn("default", json.loads((self.home / "usage.json").read_text()))
+
+    def test_list_says_when_claude_code_saved_no_usage_answer(self):
+        r = self.rotate(["account", "list"])  # MOCK_USAGE has no answer for main@example.com
+        self.assertIn("default: Claude Code saved no new /usage answer", r.stderr)
 
     def test_subcommands_run_on_main_login_without_hooks(self):
         r = self.rotate(["auth", "status"], CLAUDE_CONFIG_DIR="/should/be/dropped")

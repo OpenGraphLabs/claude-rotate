@@ -32,15 +32,29 @@ carry no reset time, so the limit is assumed to last model_cooldown_hours, and i
 once a transcript shows that model answering on the account again. Subagent transcripts are scanned
 for these limits on exit too.
 
-`account list` also draws each account's 5-hour and 7-day usage as bars. Claude Code hands those
-numbers only to the statusLine command, so `claude-rotate account statusline` is meant to run there:
-it records the reading for the account the wrapper launched (CLAUDE_ROTATE_ACCOUNT) and prints it.
+`account list` also draws each account's 5-hour and 7-day usage as bars, plus one per model with an
+allowance of its own (Fable). Claude Code hands the 5-hour and 7-day numbers to the statusLine
+command, so `claude-rotate account statusline` is meant to run there: it records the reading for the
+account the wrapper launched (CLAUDE_ROTATE_ACCOUNT) and prints it. The per-model numbers exist only
+in Claude Code's /usage answer, which it keeps in each slot's .claude.json; `account list` has Claude
+Code fetch it again (`claude -p /usage`, no model call) when it is older than ten minutes, and the
+wrapper applies it to the recorded limits: 100 % is a limit until the window resets, room left ends
+an older limit.
+
+A slot is a config directory, and any /login or /logout inside a session signs in again the slot that
+session runs on. So limits and readings are kept with the login they belong to, not the slot: the
+wrapper stamps each launch with the slot's login (CLAUDE_ROTATE_LOGIN), and a session that outlives
+its slot's sign-in keeps reporting for that login (a running session keeps its credentials). Its
+readings and limits go to the slot now holding that login, or nowhere. Entries recorded for another
+login than the slot's are dropped, and a statusLine reading of another week than /usage's is too.
+logins.json keeps the login each slot should hold (set by `account add`/`login`); every launch and
+`account list` warn when a slot holds another one.
 
 usage:
   claude-rotate [claude args...]              run claude on the first account that is not limited
   claude-rotate account add NAME [--email E] [--no-login]
   claude-rotate account login NAME [--email E]
-  claude-rotate account list                  accounts, recorded limits and usage bars
+  claude-rotate account list [--cached]       accounts, limits and usage bars (--cached: no /usage)
   claude-rotate account reset [NAME]          forget recorded limits
   claude-rotate account statusline            statusLine command: record and print session usage
   claude-rotate account help                  print this text
@@ -81,6 +95,7 @@ RUNS = HOME / "runs"
 CONFIG = HOME / "config.json"
 STATE = HOME / "state.json"
 USAGE = HOME / "usage.json"
+LOGINS = HOME / "logins.json"
 FALLBACKS = HOME / "fallbacks.json"
 SELF = os.path.realpath(__file__)
 DEFAULT = "default"
@@ -153,8 +168,16 @@ SUBCOMMANDS = {
     "plugin", "plugins", "purge", "respawn", "rm", "sessions", "setup-token", "stop", "kill",
     "ultrareview", "update", "upgrade",
 }
-# Rate-limit windows of the statusLine payload, in display order: (payload key, label).
+# Rate-limit windows of the statusLine payload, in display order: (payload key, label). Claude
+# Code's /usage answer names them the same way.
 USAGE_WINDOWS = [("five_hour", "5h"), ("seven_day", "7d")]
+# `account list` has Claude Code fetch /usage again when its saved answer is older than this.
+USAGE_MAX_AGE = 600
+USAGE_TIMEOUT = 90
+# `claude -p /usage` without MCP servers, user settings (hooks, plugins) or a saved session: about
+# 11 s instead of 14, and nothing left behind.
+USAGE_COMMAND = ["-p", "/usage", "--output-format", "json", "--no-session-persistence",
+                 "--strict-mcp-config", "--setting-sources", "project"]
 # How an account-wide limit message names its window ("You've hit your weekly limit · resets ..."),
 # as Claude Code itself matches them.
 LIMIT_WINDOWS = {"five_hour": ("5-hour limit", "session limit"), "seven_day": ("weekly limit",)}
@@ -213,8 +236,16 @@ def update_json(path, fn, read=read_json):
 
 
 def with_state(fn):
-    """Read-modify-write state.json under a lock; returns fn(state)."""
-    return update_json(STATE, fn)
+    """Read-modify-write state.json under a lock; returns fn(state). Limits recorded for a login an
+    account slot has left are dropped first, and Claude Code's newer /usage answers applied."""
+    def own(state):
+        for name in set(state) | set(load_config()["order"]):
+            login, usage = slot(name)
+            keep_login(state, name, login)
+            if usage:
+                sync_limits(state, name, login, usage)
+        return fn(state)
+    return update_json(STATE, own)
 
 
 def main_json():
@@ -254,6 +285,105 @@ def same_login(cfg, name):
     return next((a for a in cfg["order"] if a != name and login and account_login(a) == login), None)
 
 
+def parse_iso(text):
+    """Epoch seconds of an ISO 8601 time such as "2026-12-21T17:00:00+00:00", or None."""
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def cached_usage(data):
+    """The /usage answer Claude Code saved in a .claude.json (cachedUsageUtilization, undocumented;
+    seen in 2.1.353), if it is for the login signed in there: {"read_at": epoch, "windows":
+    {"five_hour"|"seven_day": reading}, "models": {"fable": reading}} with readings of
+    {"used_percentage", "resets_at"}. A model's meter is a "weekly_scoped" limit with a scope_key."""
+    cache, oauth = data.get("cachedUsageUtilization") or {}, data.get("oauthAccount") or {}
+    if not oauth.get("accountUuid") or cache.get("accountUuid") != oauth["accountUuid"]:
+        return None
+    usage = {"read_at": (cache.get("fetchedAtMs") or 0) / 1000, "windows": {}, "models": {}}
+
+    def add(into, key, pct, resets):
+        resets = parse_iso(resets)
+        if key and isinstance(pct, (int, float)) and resets:
+            into[key] = {"used_percentage": pct, "resets_at": resets}
+
+    utilization = cache.get("utilization") or {}
+    for key, _ in USAGE_WINDOWS:  # null: no window running, 0 %
+        window = utilization.get(key) or {}
+        add(usage["windows"], key, window.get("utilization"), window.get("resets_at"))
+    for meter in utilization.get("limits") or []:
+        if meter.get("kind") == "weekly_scoped":
+            add(usage["models"], meter.get("scope_key"), meter.get("percent"), meter.get("resets_at"))
+    return usage
+
+
+def slot(name):
+    """(login, usage) of an account slot: the login it is signed in to as "email/organization"
+    (None when signed out or while Claude Code rewrites the file) and cached_usage()."""
+    for attempt in range(3):
+        try:
+            data = read_json(account_json(name), {})
+            break
+        except ValueError:
+            time.sleep(0.05)
+    else:
+        return None, None
+    oauth = data.get("oauthAccount") or {}
+    if not oauth.get("emailAddress"):
+        return None, None
+    return f"{oauth['emailAddress']}/{oauth.get('organizationUuid') or ''}", cached_usage(data)
+
+
+def keep_login(data, name, login):
+    """Drop data[name] (limits or usage readings) if it was recorded for another login than the
+    slot's: quota belongs to the login, and /login inside a session signs the slot it runs on in to
+    another account. An entry from before logins were recorded is taken to be the current one's."""
+    entry = data.get(name)
+    if login and isinstance(entry, dict) and entry.setdefault("login", login) != login:
+        del data[name]
+
+
+def same_window(a, b):
+    return abs(a["resets_at"] - b["resets_at"]) < 60
+
+
+def login_owner(account, login, cfg=None):
+    """The account slot that what a session reports (usage, limits) belongs to. A session keeps the
+    sign-in it was launched with (`login`, CLAUDE_ROTATE_LOGIN) even after its slot signs in to
+    another account; then it is the slot now holding that login, or None when no slot does."""
+    if not login or slot(account)[0] in (None, login):
+        return account
+    return next((a for a in (cfg or load_config())["order"] if slot(a)[0] == login), None)
+
+
+def check_logins(names):
+    """{slot: (expected login, current login)} for slots signed in to another login than the one
+    recorded in logins.json (by `account add`/`login`, or when first seen). A /login or /logout
+    inside a session signs in again the slot that session runs on; nothing else tells."""
+    def check(known):
+        drift = {}
+        for name in names:
+            login = slot(name)[0]
+            if name not in known:
+                if login:
+                    known[name] = login
+            elif login != known[name]:
+                drift[name] = (known[name], login)
+        return drift
+    return update_json(LOGINS, check)
+
+
+def login_email(login):
+    return login.split("/")[0] if login else "nothing"
+
+
+def drift_warning(name, expected, login):
+    return (f"warning: {name} is signed in to {login_email(login)}, not {login_email(expected)}. A "
+            f"/login or /logout inside a session changes the slot it runs on; run `claude-rotate "
+            f"account login {name}` to sign {name} in to the account it should hold.")
+
+
 def find_claude():
     if os.environ.get("CLAUDE_ROTATE_CLAUDE_BIN"):
         return os.environ["CLAUDE_ROTATE_CLAUDE_BIN"]
@@ -266,7 +396,7 @@ def find_claude():
 
 # ---------------------------------------------------------------- account directories
 
-def link_shared(name):
+def link_shared(name, warn=True):
     d = ACCOUNTS / name
     for n in SESSION_DIRS:
         (SHARED / n).mkdir(exist_ok=True)
@@ -277,6 +407,8 @@ def link_shared(name):
         if link.is_symlink():
             continue
         if link.exists():
+            if not warn:
+                continue
             info(f"{link} is a separate copy, not a link to {entry}; changes there are not shared. "
                  f"Merge it into {entry} and delete it to share it again.")
             continue
@@ -303,12 +435,12 @@ def sync_global_config(name, prev):
         write_json(path, data)
 
 
-def prepare_account(name, prev=None):
+def prepare_account(name, prev=None, warn=True):
     if name == DEFAULT:
         return
     if not (ACCOUNTS / name).is_dir():
         die(f"account {name} has no directory {ACCOUNTS / name}; run `claude-rotate account add {name}`")
-    link_shared(name)
+    link_shared(name, warn)
     sync_global_config(name, prev)
 
 
@@ -403,6 +535,39 @@ def record_limit(state, account, message, now, cfg, at=None):
         entry["limited_until"] = reset or at + cfg["cooldown_minutes"] * 60
         current.update(entry)
     return model, entry["limited_until"]
+
+
+def sync_limits(state, name, login, usage):
+    """Apply a /usage answer newer than the last one applied to an account's limits. A model or a
+    window at 100 % is limited until it resets; a limit recorded before the answer ends when the
+    answer shows room left. Limits recorded after it, and account-wide limits that name no window
+    (a cooldown guess), are left alone."""
+    entry, at = state.get(name) or {"login": login}, usage["read_at"]
+    if at <= entry.get("usage_read_at", 0):
+        return
+    entry["usage_read_at"] = at
+    models = entry.get("models") or {}
+    for model, reading in usage["models"].items():
+        old = models.get(model) or {}
+        if old.get("recorded_at", 0) > at:
+            continue
+        if reading["used_percentage"] >= 100:
+            models[model] = {"message": old.get("message") or f"Claude Code /usage: {model} at 100 %",
+                             "recorded_at": old.get("recorded_at") or at,
+                             "limited_until": reading["resets_at"]}
+        else:
+            models.pop(model, None)
+    entry.update(models=models) if models else entry.pop("models", None)
+    if entry.get("recorded_at", 0) <= at:
+        full = {k: r for k, r in usage["windows"].items() if r["used_percentage"] >= 100}
+        if full:
+            key = max(full, key=lambda k: full[k]["resets_at"])
+            entry.update(message=f"You've hit your {LIMIT_WINDOWS[key][0]} (Claude Code /usage)",
+                         recorded_at=at, limited_until=full[key]["resets_at"])
+        elif limit_window(entry, at):
+            for key in ("message", "recorded_at", "limited_until"):
+                entry.pop(key, None)
+    state[name] = entry
 
 
 def usable(cfg):
@@ -507,8 +672,12 @@ def signal_limit(account, run, message, source):
         own = (source != "SubagentStop" and os.environ.get("CLAUDE_ROTATE_OWN_MODEL")
                and fallback_model(session.get("session_id")))
 
+        owner = login_owner(account, os.environ.get("CLAUDE_ROTATE_LOGIN"), cfg)
+        if owner != account:
+            log_event(run, account, "limit_other_login", owner=owner)
+
         def record(state):
-            model, until = record_limit(state, account, message, now, cfg)
+            model, until = record_limit(state if owner else {}, owner or account, message, now, cfg)
             return model, until, switch_for(cfg, state, account, now, model, model_switch, current, own)
 
         model, until, target = with_state(record)
@@ -1093,9 +1262,13 @@ def cmd_run(args):
         try:
             prepare_account(account, prev)
             env = account_env(account)
+            launched = slot(account)[0]
             env.update(CLAUDE_ROTATE_ACCOUNT=account, CLAUDE_ROTATE_RUN=run,
+                       CLAUDE_ROTATE_LOGIN=launched or "",
                        CLAUDE_ROTATE_MODEL_SWITCH="1", CLAUDE_ROTATE_OWN_MODEL="1")
             info(f"account {account} ({account_email(account) or 'not signed in'})")
+            for name, (expected, login) in check_logins([account]).items():
+                info(drift_warning(name, expected, login))
             if returned:
                 log_event(run, account, "model_returned", session_id=resumed, model=own)
                 returned = False
@@ -1105,9 +1278,10 @@ def cmd_run(args):
             stopped = stop.exists()
             stop.unlink(missing_ok=True)
             session = read_json(session_file, None)
-            if session:
+            owner = login_owner(account, launched, cfg)
+            if session and owner:
                 with_state(lambda state: note_models(
-                    state, account, session.get("transcript_path"), started, cfg))
+                    state, owner, session.get("transcript_path"), started, cfg))
             evidence = read_json(RUNS / f"{run}.limit.json", None)
             message = evidence["message"] if evidence else session and limit_message(session.get("transcript_path"))
             if message is None:
@@ -1122,7 +1296,8 @@ def cmd_run(args):
                 if evidence:
                     model, until = evidence["model"], evidence["limited_until"]
                 else:
-                    model, until = record_limit(state, account, message, now, cfg)
+                    model, until = record_limit(state if owner else {}, owner or account, message,
+                                                now, cfg)
                 return model, until, switch_for(cfg, state, account, now, model, current=current,
                                                 own=own)
 
@@ -1195,6 +1370,8 @@ def cmd_login(name, email):
     if account_login(name) != before:  # recorded limits and usage belong to the previous login
         with_state(lambda state: state.pop(name, None))
         update_json(USAGE, lambda usage: usage.pop(name, None))
+    login = slot(name)[0]
+    update_json(LOGINS, lambda known: known.update({name: login}) if login else known.pop(name, None))
     twin = same_login(load_config(), name)
     if twin:
         info(f"warning: {twin} is signed in to the same account, so {name} adds no quota. Run "
@@ -1211,11 +1388,21 @@ def usage_readings(rate_limits):
             yield key, label, pct, resets
 
 
-def merge_usage(windows, rate_limits, now):
+def merge_usage(windows, rate_limits, now, usage=None):
     """Fold one statusLine reading into an account's stored windows. Usage only grows within a
     window, and a session that last heard from the API earlier still reports its older number, so
-    the highest reading of a window wins and a reading of an earlier window is dropped."""
+    the highest reading of a window wins and a reading of an earlier window is dropped. A reading of
+    another window than the running one in Claude Code's /usage answer (`usage`) is another login's
+    (a session started before its slot signed in to another account): it is dropped, and so is a
+    stored reading of such a window."""
+    running = (usage or {}).get("windows") or {}
     for key, _, pct, resets in usage_readings(rate_limits):
+        window = running.get(key)
+        if window and window["resets_at"] > now:
+            if not same_window({"resets_at": resets}, window):
+                continue
+            if key in windows and not same_window(windows[key], window):
+                del windows[key]
         old = windows.get(key)
         if old is None or resets > old["resets_at"] or (
                 resets == old["resets_at"] and pct >= old["used_percentage"]):
@@ -1231,8 +1418,16 @@ def cmd_statusline():
     payload = json.load(sys.stdin)
     rate_limits = payload.get("rate_limits") or {}
     account, now = os.environ.get("CLAUDE_ROTATE_ACCOUNT"), time.time()
+    account = account and login_owner(account, os.environ.get("CLAUDE_ROTATE_LOGIN"))
     if account and rate_limits:
-        update_json(USAGE, lambda u: merge_usage(u.setdefault(account, {}), rate_limits, now))
+        login, usage = slot(account)
+
+        def merge(data):
+            keep_login(data, account, login)
+            merge_usage(data.setdefault(account, {"login": login} if login else {}), rate_limits,
+                        now, usage)
+
+        update_json(USAGE, merge)
     text = usage_text(rate_limits)
     if text:
         print(text)
@@ -1258,34 +1453,99 @@ def limit_window(limit, now):
     return None
 
 
-def usage_lines(windows, limit, now, color=False):
-    """`account list` lines for one account: a bar per window, then a full bar per model whose own
-    limit is active. A window the account's active limit names is full; one with no reading, or
-    whose reading has reset, is empty."""
+def window_reading(stored, answer, now):
+    """What a window's bar shows: the statusLine reading or the /usage answer's, the higher one of
+    the running window (usage only grows within a window), or None. While /usage names a running
+    window, a stored reading of another window is another login's and does not count."""
+    if answer and answer["resets_at"] > now:
+        if stored and same_window(stored, answer):
+            return max(stored, answer, key=lambda r: (r["used_percentage"], r["read_at"]))
+        return answer
+    return stored if stored and stored["resets_at"] > now else None
+
+
+def bar_value(reading, limit, now):
+    """(percent, note) of one bar. An active limit fills it (a limit a newer /usage answer
+    disproves is gone by now: sync_limits), unless a reading already shows it full."""
+    if limit and limit.get("limited_until", 0) > now and not (
+            reading and reading["used_percentage"] >= 100):
+        return 100, (f"resets {fmt_time(limit['limited_until'])} · "
+                     f"limit hit {fmt_time(limit['recorded_at'])}")
+    if reading:
+        return reading["used_percentage"], (f"resets {fmt_time(reading['resets_at'])} · "
+                                            f"read {fmt_time(reading['read_at'])}")
+    return 0, ""
+
+
+def usage_lines(windows, limit, now, usage=None, color=False):
+    """`account list` lines for one account: a bar per window, then a bar per model that has an
+    allowance of its own in the /usage answer (`usage`, from cached_usage) or an active limit of
+    its own. A window the account's active limit names is full; one with no reading, or whose
+    reading has reset, is empty."""
+    limit, usage = limit or {}, usage or {"read_at": 0, "windows": {}, "models": {}}
+
+    def answer(reading):
+        return reading and {**reading, "read_at": usage["read_at"]}
+
     full, rows = limit_window(limit, now), []
     for key, label in USAGE_WINDOWS:
-        w = windows.get(key)
-        if key == full:
-            pct, note = 100, (f"resets {fmt_time(limit['limited_until'])} · "
-                              f"limit hit {fmt_time(limit['recorded_at'])}")
-        elif w and w["resets_at"] > now:
-            pct, note = w["used_percentage"], (f"resets {fmt_time(w['resets_at'])} · "
-                                               f"read {fmt_time(w['read_at'])}")
-        else:
-            pct, note = 0, ""
-        rows.append((label, pct, note))
-    for model, entry in sorted(((limit or {}).get("models") or {}).items()):
-        if entry.get("limited_until", 0) > now:
-            rows.append((model, 100, f"resets {fmt_time(entry['limited_until'])} · "
-                                     f"limit hit {fmt_time(entry['recorded_at'])}"))
+        reading = window_reading(windows.get(key), answer(usage["windows"].get(key)), now)
+        rows.append((label, *bar_value(reading, limit if key == full else None, now)))
+    models = limit.get("models") or {}
+    for model in sorted(set(usage["models"]) | {m for m, e in models.items()
+                                                 if e.get("limited_until", 0) > now}):
+        reading = answer(usage["models"].get(model))
+        reading = reading if reading and reading["resets_at"] > now else None
+        rows.append((model, *bar_value(reading, models.get(model), now)))
     width = max(len(label) for label, _, _ in rows)
     return [f"{label:<{width}}  {usage_bar(pct, color)}  {pct:>3.0f}%  {note}".rstrip()
             for label, pct, note in rows]
 
 
-def cmd_list():
-    cfg, state, now = load_config(), read_json(STATE, {}), time.time()
-    usage = read_json(USAGE, {})
+def own_usage(data):
+    """Drop usage readings recorded for a login their account slot has left; returns data."""
+    for name in list(data):
+        keep_login(data, name, slot(name)[0])
+    return data
+
+
+def refresh_usage(names):
+    """Have Claude Code fetch each account's /usage answer again, all at once (about 11 s): a local
+    command, so no model call and no quota spent. Claude Code saves the answer in the slot's
+    .claude.json, where cached_usage() reads it."""
+    if not names:
+        return
+    info(f"asking Claude Code for the usage of {', '.join(names)}")
+    claude, runs = find_claude(), []
+    before = {name: (slot(name)[1] or {}).get("read_at", 0) for name in names}
+    for name in names:
+        prepare_account(name, warn=False)  # a launch reports separate copies; a listing need not
+        runs.append((name, subprocess.Popen(
+            [claude, *USAGE_COMMAND], env=account_env(name), cwd=HOME, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
+    deadline = time.monotonic() + USAGE_TIMEOUT
+    for name, proc in runs:
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            info(f"{name}: no /usage answer within {USAGE_TIMEOUT} s; showing the saved one")
+    for name in names:
+        if (slot(name)[1] or {}).get("read_at", 0) <= before[name]:
+            info(f"{name}: Claude Code saved no new /usage answer, so its bars may be old. If this "
+                 f"keeps happening, Claude Code has changed how it keeps /usage "
+                 f"(cachedUsageUtilization in .claude.json) and claude-rotate needs updating.")
+
+
+def cmd_list(refresh=True):
+    cfg, now = load_config(), time.time()
+    drift = check_logins(usable(cfg))
+    if refresh:
+        slots = {n: slot(n) for n in usable(cfg)}
+        refresh_usage([n for n, (login, usage) in slots.items()
+                       if login and (usage or {}).get("read_at", 0) < now - USAGE_MAX_AGE])
+    state, usage = with_state(lambda state: state), update_json(USAGE, own_usage)
     color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
     for name in cfg["order"]:
         if name != DEFAULT and not (ACCOUNTS / name).is_dir():
@@ -1297,11 +1557,15 @@ def cmd_list():
         twin = same_login(cfg, name)
         if twin:
             status += f" · same login as {twin}"
+        if name in drift:
+            status += f" · was {login_email(drift[name][0])}"
         for model in active_models(state, name, now):
             status += f" · {model} limited until {fmt_time(model_limited_until(state, name, model))}"
         print(f"{name:<16} {account_email(name) or 'not signed in':<36} {status}")
-        for line in usage_lines(usage.get(name, {}), state.get(name), now, color):
+        for line in usage_lines(usage.get(name, {}), state.get(name), now, slot(name)[1], color):
             print(f"{'':<17}{line}")
+    for name, (expected, login) in drift.items():
+        info(drift_warning(name, expected, login))
     return 0
 
 
@@ -1324,8 +1588,8 @@ def cmd_account(argv):
         return cmd_add(rest[0], email, not no_login)
     if sub == "login" and len(rest) == 1:
         return cmd_login(rest[0], email)
-    if sub == "list" and not rest:
-        return cmd_list()
+    if sub == "list" and rest in ([], ["--cached"]):
+        return cmd_list(refresh=not rest)
     if sub == "reset" and len(rest) <= 1:
         return cmd_reset(rest[0] if rest else None)
     if sub == "statusline" and not rest:

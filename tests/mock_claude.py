@@ -13,7 +13,9 @@ removes an entry, and `--resume` of a listed background session is refused as Cl
 it. With MOCK_AGENT_KIND a limited session lists itself there with that kind: "background", as a
 session moved to the background does, or "interactive".
 
-`auth login` signs the account in as MOCK_LOGIN_EMAIL.
+`auth login` signs the account in as MOCK_LOGIN_EMAIL. `-p /usage` saves the utilization that
+MOCK_USAGE (JSON: email -> utilization) holds for the signed-in email as cachedUsageUtilization, as
+Claude Code does with its /usage answer.
 """
 import json
 import os
@@ -56,7 +58,8 @@ def main(argv):
     if argv[:2] == ["auth", "login"]:
         path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
         data = json.loads(path.read_text()) if path.exists() else {}
-        data["oauthAccount"] = {"emailAddress": os.environ["MOCK_LOGIN_EMAIL"]}
+        email = os.environ["MOCK_LOGIN_EMAIL"]
+        data["oauthAccount"] = {"emailAddress": email, "accountUuid": f"uuid-{email}"}
         path.write_text(json.dumps(data))
         return 0
     settings, resume, printing, model = {}, None, False, None
@@ -77,9 +80,21 @@ def main(argv):
     with open(os.environ["MOCK_LOG"], "a") as f:
         f.write(json.dumps({"argv": argv, "account": account, "cwd": os.getcwd(),
                             "run": os.environ.get("CLAUDE_ROTATE_RUN"),
+                            "login": os.environ.get("CLAUDE_ROTATE_LOGIN"),
                             "tty": sys.stdin.isatty(),
                             "size": list(fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
                             if sys.stdin.isatty() else None}) + "\n")
+    if argv[:2] == ["-p", "/usage"]:
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+        data = json.loads(path.read_text())
+        oauth = data.get("oauthAccount") or {}
+        answers = json.loads(os.environ.get("MOCK_USAGE") or "{}")
+        if oauth.get("emailAddress") in answers:
+            data["cachedUsageUtilization"] = {
+                "fetchedAtMs": time.time() * 1000, "accountUuid": oauth.get("accountUuid"),
+                "utilization": answers[oauth["emailAddress"]]}
+            path.write_text(json.dumps(data))
+        return 0
     if argv[:1] == ["stop"]:
         write_agents([a for a in read_agents() if a["id"] != argv[1]])
         print(f"stopped {argv[1]}")

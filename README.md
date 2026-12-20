@@ -16,7 +16,8 @@ the conversation over. `claude-rotate` is a single-file Python wrapper that:
   records when that account resets, and relaunches `claude --resume <session>` on the next free
   account with a short "continue where you left off" prompt;
 - does the same for `claude -p` (print mode) runs after they exit;
-- shows each account's 5-hour and 7-day usage as bars in `claude-rotate account list`.
+- shows each account's 5-hour, 7-day and per-model (Fable) usage as bars in
+  `claude-rotate account list`.
 
 Works on macOS and Linux with Python 3.9+ and Claude Code 2.1.x. Only use accounts you are
 entitled to use under Anthropic's terms.
@@ -81,15 +82,29 @@ Five steps, about two minutes. Assumes `claude` is installed and signed in to yo
 
 `account list` marks a slot `same login as NAME` when two slots are signed in to one account, which
 happens when the browser was still signed in to the first one. Such a slot adds no quota; run
-`claude-rotate account login SLOT` again and open the link in a private window. Signing a slot in
-to a different account clears the limits and usage recorded for the old one.
+`claude-rotate account login SLOT` again and open the link in a private window.
+
+A slot is only a config directory: `/login` or `/logout` inside any session signs in again the slot
+that session runs on. claude-rotate keeps the account each slot should hold (set by `account add`
+and `account login`) and warns at every launch and in `account list` when a slot holds another one:
+
+```
+[claude-rotate] warning: default is signed in to you@gmail.com, not you@company.com. A /login or
+/logout inside a session changes the slot it runs on; run `claude-rotate account login default` to
+sign default in to the account it should hold.
+```
+
+Limits and usage belong to the account, not the slot. Each launch is stamped with the slot's
+account (`CLAUDE_ROTATE_LOGIN`); a session that outlives its slot's sign-in keeps its credentials, so
+what it reports is filed under the slot that now holds its account, or dropped. What was recorded
+for a slot's previous account no longer counts for it.
 
 ### Day to day
 
 - **Which account am I on?** The `[claude-rotate] account ...` line at the top of every session,
   or `claude-rotate account list` from another terminal.
-- **How much of each account is used?** `claude-rotate account list` draws it once your status
-  line feeds the wrapper; see [Usage bars](#usage-bars).
+- **How much of each account is used?** `claude-rotate account list`; see
+  [Usage bars](#usage-bars).
 - **An account is marked limited but I know it has reset.** `claude-rotate account reset NAME`
   clears the record. The wrapper only trusts the reset time printed in the limit message; when
   it cannot parse one it waits `cooldown_minutes` (default 60) before trying that account again.
@@ -109,59 +124,79 @@ to a different account clears the limits and usage recorded for the old one.
 
 ## Usage bars
 
-`claude-rotate account list` draws each account's 5-hour and 7-day usage:
+`claude-rotate account list` draws each account's 5-hour and 7-day usage, and a bar for each model
+with an allowance of its own:
 
 ```
-default          you@company.com                      limited until 11-03 02:00
-                 5h  ░░░░░░░░░░░░░░░░░░░░    0%
-                 7d  ████████████████████  100%  resets 11-03 02:00 · limit hit 11-02 20:14
-personal         you@gmail.com                        available
-                 5h  ███████░░░░░░░░░░░░░   35%  resets 11-02 23:00 · read 11-02 22:31
-                 7d  ███░░░░░░░░░░░░░░░░░   14%  resets 11-07 10:00 · read 11-02 22:31
-team             you@team.com                         available · fable limited until 11-05 02:00
+[claude-rotate] asking Claude Code for the usage of default, personal
+default          you@company.com                      available · fable limited until 12-22 02:00
                  5h     ░░░░░░░░░░░░░░░░░░░░    0%
-                 7d     ██████████░░░░░░░░░░   51%  resets 11-05 02:00 · read 11-02 22:31
-                 fable  ████████████████████  100%  resets 11-05 02:00 · limit hit 11-02 18:58
+                 7d     █████████████░░░░░░░   64%  resets 12-22 02:00 · read 12-20 21:42
+                 fable  ████████████████████  100%  resets 12-22 02:00 · read 12-20 21:42
+personal         you@gmail.com                        available
+                 5h     ███████░░░░░░░░░░░░░   35%  resets 12-20 23:00 · read 12-20 22:31
+                 7d     ███░░░░░░░░░░░░░░░░░   14%  resets 12-25 10:00 · read 12-20 22:31
+                 fable  ██░░░░░░░░░░░░░░░░░░   10%  resets 12-25 10:00 · read 12-20 21:42
 ```
 
-Claude Code hands these numbers (`rate_limits.five_hour` / `seven_day`: percent used and reset
-time) only to the [statusLine](https://code.claude.com/docs/en/statusline) command, so
-that command has to pass them on. The wrapper does not set `statusLine` itself, because
-`--settings` would replace yours.
+The numbers come from two places:
 
-- **No status line yet.** In `~/.claude/settings.json`:
+- **Claude Code's `/usage` answer.** It is the only source of the per-model numbers (a weekly
+  Fable allowance is a share of the 7-day one, so Fable can be used up at 50 % of the week).
+  Claude Code saves the answer in each slot's `.claude.json`. When a slot's saved answer is older
+  than ten minutes, `account list` has Claude Code fetch it again with
+  `claude -p /usage --no-session-persistence ...`, all slots at once (about 15 s). `/usage` is a
+  local command: no model call, no quota spent, no session left behind. `account list --cached`
+  skips this. The saved answer is undocumented Claude Code state (seen in 2.1.353); if a release
+  stops saving it, the bars fall back to the status line's numbers.
+- **The status line.** Claude Code hands the 5-hour and 7-day numbers (`rate_limits.five_hour` /
+  `seven_day`) to the [statusLine](https://code.claude.com/docs/en/statusline) command as the
+  conversation goes on, so that command has to pass them on. The wrapper does not set `statusLine`
+  itself, because `--settings` would replace yours.
 
-  ```json
-  "statusLine": {"type": "command", "command": "claude-rotate account statusline"}
-  ```
+  - **No status line yet.** In `~/.claude/settings.json`:
 
-  The status line then reads `5h 35% · 7d 14%`.
+    ```json
+    "statusLine": {"type": "command", "command": "claude-rotate account statusline"}
+    ```
 
-- **Your own status line script.** Give it the same payload and ignore the output:
+    The status line then reads `5h 35% · 7d 14%`.
 
-  ```sh
-  payload=$(cat)
-  printf '%s' "$payload" | claude-rotate account statusline >/dev/null 2>&1
-  # ... the rest of your script reads "$payload"
-  ```
+  - **Your own status line script.** Give it the same payload and ignore the output:
+
+    ```sh
+    payload=$(cat)
+    printf '%s' "$payload" | claude-rotate account statusline >/dev/null 2>&1
+    # ... the rest of your script reads "$payload"
+    ```
+
+The `/usage` answer also updates the recorded limits, so the wrapper starts new sessions on an
+account where the model is free without hitting the limit first: a model or window at 100 % is
+limited until it resets, and an answer with room left ends a limit recorded before it.
 
 What the bars mean:
 
-- A reading belongs to the account in `CLAUDE_ROTATE_ACCOUNT`, which the wrapper sets for the
-  session. Sessions started with `command claude` are not recorded.
-- Only interactive sessions draw a status line, and Claude Code redraws it as the conversation
-  changes. An account nobody has used since shows its last reading and when it was taken
-  (`read ...`).
+- A status-line reading belongs to the account in `CLAUDE_ROTATE_ACCOUNT`, which the wrapper sets
+  for the session. Sessions started with `command claude` are not recorded.
+- Only interactive sessions draw a status line. An account nobody has used since shows its last
+  reading and when it was taken (`read ...`).
 - A window with no reading, or whose reading has reset, shows 0 %. Claude Code passes a window
   only while the API reports one; Claude's usage data gives a 5-hour window that has not started
   as 0 % with no reset time.
 - A window the account's recorded limit names ("You've hit your weekly limit", "... 5-hour
   limit", "... session limit") shows 100 % until that limit ends (`limit hit ...`).
 - A model with its own limit ("You've hit your Fable limit", "You've reached your Fable limit")
-  gets a full bar under the windows until that limit ends. The account stays available: the 7-day
-  bar counts every model, so it can sit well below 100 % while one model is used up.
+  shows 100 % until that limit ends. The account stays available: the 7-day bar counts every
+  model, so it can sit well below 100 % while one model is used up.
 - Several sessions on one account each report what they last heard from the API, so the highest
   reading of a window wins until the window resets.
+- A session started before its slot signed in to another account keeps reporting the old
+  account; its readings are filed under that account (see [Quick start](#quick-start)). As a second
+  check, while the slot's `/usage` answer names a running window, a status-line reading of another
+  window is dropped. Sessions started by a wrapper older than this check carry no account stamp,
+  and only this second check covers them.
+- When Claude Code saves no new `/usage` answer, `account list` says so; if that keeps happening, a
+  Claude Code release has changed how it keeps `/usage` and claude-rotate needs updating.
 - Bars turn yellow at 70 % and red at 90 % on a terminal; set `NO_COLOR` to turn colour off.
 
 ## Command reference
@@ -170,7 +205,7 @@ What the bars mean:
 claude-rotate [claude args...]                  run claude on the first account that is not limited
 claude-rotate account add NAME [--email E] [--no-login]
 claude-rotate account login NAME [--email E]    sign in (again) on an existing account
-claude-rotate account list                      accounts, recorded limits and usage bars
+claude-rotate account list [--cached]           accounts, limits and usage bars (--cached: no /usage)
 claude-rotate account reset [NAME]              forget recorded limits
 claude-rotate account statusline                statusLine command: record and print session usage
 claude-rotate account help
@@ -271,8 +306,10 @@ Files:
 ~/.claude-accounts/
   config.json     order, cooldown_minutes, model_cooldown_hours, model_fallbacks,
                   continue_prompt, model_switch_prompt
-  state.json      per-account limited_until + the limit message
-  usage.json      per-account 5h/7d usage readings from the status line
+  state.json      per-account limited_until + the limit message, the login they belong to and
+                  the last /usage answer applied
+  usage.json      per-account 5h/7d usage readings from the status line and their login
+  logins.json     the account each slot should hold (account add / login), checked at launch
   fallbacks.json  per-session: the model a session was moved off when it fell back
   accounts/<n>/   CLAUDE_CONFIG_DIR of each extra account
   runs/           per-launch session and limit evidence while a wrapper is running
@@ -294,6 +331,11 @@ Environment variables: `CLAUDE_ROTATE_HOME` (default `~/.claude-accounts`),
 - Detection diagnostics do not contain prompts or captured terminal output. The PTY detector
   keeps only a bounded in-memory text tail; it does not save a terminal recording.
 - Not tested on Windows (uses `fcntl` and POSIX signals).
+- Per-model usage depends on undocumented Claude Code behaviour: `claude -p /usage` answering
+  without a model call and saving `cachedUsageUtilization` in `.claude.json` (seen in 2.1.353).
+  `account list` reports when no new answer was saved.
+- Claude Code may also pick up a slot's new sign-in inside a running session. If it does, the
+  launch stamp names the old account; the `/usage` window check then drops those readings.
 
 ## Development
 
