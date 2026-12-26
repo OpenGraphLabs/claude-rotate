@@ -13,6 +13,12 @@ removes an entry, and `--resume` of a listed background session is refused as Cl
 it. With MOCK_AGENT_KIND a limited session lists itself there with that kind: "background", as a
 session moved to the background does, or "interactive".
 
+A resumed interactive session on an account listed in MOCK_OWNER_DIALOG first stops at "This session
+belongs to another account", drawn as Claude Code draws it, and takes arrow keys and Enter; the
+option picked is appended to MOCK_OWNER_CHOICE, and "Copy to ..." continues under a new session id.
+MOCK_OWNER_DIALOG_CONTINUE adds "Continue, and don't ask again for ..."; with MOCK_OWNER_DIALOG_DEAF
+the dialog ignores keys, as text that only shows it would.
+
 `auth login` signs the account in as MOCK_LOGIN_EMAIL. `-p /usage` saves the utilization that
 MOCK_USAGE (JSON: email -> utilization) holds for the signed-in email as cachedUsageUtilization, as
 Claude Code does with its /usage answer.
@@ -20,12 +26,14 @@ Claude Code does with its /usage answer.
 import json
 import os
 import fcntl
+import select
 import signal
 import struct
 import subprocess
 import sys
 import time
 import termios
+import tty
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +57,51 @@ def read_agents():
 
 def write_agents(agents):
     Path(os.environ["MOCK_AGENTS"]).write_text(json.dumps(agents))
+
+
+def owner_dialog():
+    """Draw the dialog, take keys until Enter; return the option picked (None if it timed out)."""
+    path = Path(os.environ.get("CLAUDE_CONFIG_DIR", "")) / ".claude.json"
+    email = ((json.loads(path.read_text()) if path.exists() else {}).get("oauthAccount") or {}).get(
+        "emailAddress") or "nobody@example.com"
+    options = ["Exit Claude Code", "Change login"]
+    if os.environ.get("MOCK_OWNER_DIALOG_CONTINUE"):
+        options.append("Continue, and don't ask again for another account")
+    options.append(f"Copy to {email} and continue")
+    at = 1
+
+    def row(i):
+        return (f" \x1b[38;2;177;185;249m❯ \x1b[4G{options[i]}\x1b[m" if i == at
+                else f"   {options[i]}")
+
+    out = ("\r\r\n \x1b[38;2;255;193;7;1mThis session belongs to another account\x1b[m\r\r\n\r\n"
+           " Started as \x1b[15Ganother account\r\r\n"
+           f" Logged in as \x1b[15G{email}\r\r\n\r\n"
+           + "".join(row(i) + "\r\r\n" for i in range(len(options)))
+           + "\r\n \x1b[38;2;168;168;168menter to confirm · \x1b[21Gesc to exit\x1b[m\r\r\n")
+    os.write(1, out.encode())
+    fd, saved = 0, termios.tcgetattr(0)
+    tty.setraw(fd)
+    try:
+        deadline = time.time() + float(os.environ.get("MOCK_WAIT", "10"))
+        while time.time() < deadline:
+            if not select.select([fd], [], [], 0.1)[0]:
+                continue
+            keys = os.read(fd, 64)
+            if os.environ.get("MOCK_OWNER_DIALOG_DEAF"):
+                continue
+            for key in keys.replace(b"\x1b[A", b"U").replace(b"\x1b[B", b"D"):
+                key = bytes([key])
+                if key == b"\r":
+                    return options[at]
+                if key in (b"U", b"D"):
+                    old, at = at, max(0, min(len(options) - 1, at + (1 if key == b"D" else -1)))
+                    # Only the two rows that change are drawn again, as Claude Code does.
+                    first, second = sorted((old, at))
+                    os.write(1, f"\x1b[3A\r{row(first)}\r\r\n{row(second)}\x1b[2G".encode())
+        return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
 def main(argv):
@@ -104,6 +157,15 @@ def main(argv):
         return 1
 
     session_id = resume or os.environ.get("MOCK_SESSION_ID") or str(uuid.uuid4())
+    if (resume and sys.stdin.isatty()
+            and account in os.environ.get("MOCK_OWNER_DIALOG", "").split(",")):
+        choice = owner_dialog()
+        with open(os.environ["MOCK_OWNER_CHOICE"], "a") as f:
+            f.write(json.dumps({"account": account, "choice": choice}) + "\n")
+        if not choice or not choice.startswith(("Copy to", "Continue")):
+            return 4
+        if choice.startswith("Copy to"):
+            session_id = str(uuid.uuid4())
     transcript = Path(os.environ["MOCK_TRANSCRIPTS"]) / f"{session_id}.jsonl"
     run_hooks(settings, "SessionStart", {
         "hook_event_name": "SessionStart", "session_id": session_id,

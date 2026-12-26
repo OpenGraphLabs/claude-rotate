@@ -34,6 +34,12 @@ carry no reset time, so the limit is assumed to last model_cooldown_hours, and i
 once a transcript shows that model answering on the account again. Subagent transcripts are scanned
 for these limits on exit too.
 
+Claude Code (2.1.341+) can stop a session resumed by another login at "This session belongs to
+another account". Before each launch the wrapper saves in the slot's .claude.json the answer that
+skips it ("Continue, and don't ask again") for every other login in the rotation; when the dialog
+comes up anyway, the PTY proxy picks that answer if offered, else "Copy to <login> and continue",
+sending Enter only after the menu has moved in answer to its arrow keys.
+
 `account list` also draws each account's 5-hour and 7-day usage as bars, plus one per model with an
 allowance of its own (Fable). Claude Code hands the 5-hour and 7-day numbers to the statusLine
 command, so `claude-rotate account statusline` is meant to run there: it records the reading for the
@@ -493,7 +499,51 @@ def sync_global_config(name, prev):
         write_json(path, data)
 
 
+def approve_moves(name, cfg=None):
+    """Let slot `name` continue the sessions every other login in the rotation started, without
+    Claude Code's "This session belongs to another account" dialog. Claude Code (2.1.341+) records
+    a session's owner in its transcript (`session-owner`: account and organization) and asks before
+    another login continues it. Its "Continue, and don't ask again" answer lives in the slot's
+    .claude.json as approvedAccountMoves["login:<account>:<org>>login:<account>:<org>"] (owner, then
+    the slot's login), and the dialog names the owner only when the slot's knownAccounts lists it.
+    Both are written for every other slot's login. Undocumented keys, seen in 2.1.358."""
+    path = account_json(name)
+    try:
+        data = read_json(path, {})
+    except ValueError:  # Claude Code is rewriting it: the next launch catches up
+        return
+    me = data.get("oauthAccount") or {}
+    if not me.get("accountUuid") or not me.get("organizationUuid"):
+        return
+    target = f"login:{me['accountUuid']}:{me['organizationUuid']}"
+    approved = data.get("approvedAccountMoves")
+    known = data.get("knownAccounts")
+    approved = approved if isinstance(approved, dict) else {}
+    known = known if isinstance(known, dict) else {}
+    before = json.dumps([approved, known], sort_keys=True)
+    for other in (cfg or load_config())["order"]:
+        try:
+            oauth = read_json(account_json(other), {}).get("oauthAccount") or {}
+        except ValueError:
+            continue
+        account, org = oauth.get("accountUuid"), oauth.get("organizationUuid")
+        if not account or not org or (account, org) == (me["accountUuid"], me["organizationUuid"]):
+            continue
+        approved[f"login:{account}:{org}>{target}"] = True
+        entry = known.get(account) if isinstance(known.get(account), dict) else {}
+        known[account] = entry
+        if oauth.get("emailAddress"):
+            entry.setdefault("emailAddress", oauth["emailAddress"])
+        orgs = entry.get("organizations") if isinstance(entry.get("organizations"), dict) else {}
+        entry["organizations"] = orgs
+        orgs.setdefault(org, oauth.get("organizationName") or oauth.get("emailAddress") or org)
+    if json.dumps([approved, known], sort_keys=True) != before:
+        data["approvedAccountMoves"], data["knownAccounts"] = approved, known
+        write_json(path, data)
+
+
 def prepare_account(name, prev=None):
+    approve_moves(name)
     if name == DEFAULT:
         return
     if not (ACCOUNTS / name).is_dir():
@@ -1051,40 +1101,35 @@ def stale_model_flag(parts, family):
     return bool(family and flags and model_family(flags[-1]) != family)
 
 
-class TerminalLimitDetector:
-    """Recognize the stopped quota banner, not arbitrary mentions of a usage limit.
+class ScreenText:
+    """The text a terminal stream draws. Ink can split UTF-8 and ANSI sequences across writes.
+    Styling (SGR) and OSC hyperlinks are dropped; any other CSI (a cursor move or erase) separates
+    draws and becomes a line break, except, with `columns`, a move to a column of the same line
+    (CSI G), which becomes a space: Claude Code draws a menu row as "❯ ESC[4G label"."""
 
-    Ink can split UTF-8 and ANSI sequences across writes. Strip styling and OSC hyperlinks,
-    retain line boundaries, and require the warning icon, reset field and Claude help link.
-    Running/grace and paid-credits banners intentionally do not match.
-    """
-    banner = re.compile(
-        r"(?:^|[\r\n])[\t ]*⚠\ufe0f?[\t ]+Usage limit reached[\t ]+·[\t ]+"
-        r"limit resets (?P<reset>[^\r\n·]{1,80}?) *· *clau\.de/wrap-up(?=\s|$)"
-    )
-
-    def __init__(self):
+    def __init__(self, keep=8192, columns=False):
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.keep, self.columns = keep, columns
         self.text = ""
         self.state = "text"
-        self.detected = False
 
     def feed(self, data):
-        if self.detected:
-            return None
+        """Add what `data` draws to self.text (its last `keep` characters) and return that part."""
+        out = []
         for c in self.decoder.decode(data):
             if self.state == "text":
                 if c == "\x1b":
                     self.state = "escape"
                 elif c in "\r\n\t" or c >= " ":
-                    self.text += c
+                    out.append(c)
             elif self.state == "escape":
                 self.state = {"[": "csi", "]": "osc"}.get(c, "text")
             elif self.state == "csi":
                 if "@" <= c <= "~":
-                    # Cursor movement/erase separates draws; SGR only changes styling.
-                    if c != "m":
-                        self.text += "\n"
+                    if c == "G" and self.columns:
+                        out.append(" ")
+                    elif c != "m":
+                        out.append("\n")
                     self.state = "text"
             elif self.state == "osc":
                 if c == "\x07":
@@ -1093,12 +1138,140 @@ class TerminalLimitDetector:
                     self.state = "osc_end"
             elif self.state == "osc_end":
                 self.state = "text" if c == "\\" else "osc"
-        self.text = self.text[-8192:]
-        match = self.banner.search(self.text)
+        new = "".join(out)
+        self.text = (self.text + new)[-self.keep:]
+        return new
+
+
+class TerminalLimitDetector:
+    """Recognize the stopped quota banner, not arbitrary mentions of a usage limit.
+
+    Require the warning icon, reset field and Claude help link on one line of what the terminal
+    draws. Running/grace and paid-credits banners intentionally do not match.
+    """
+    banner = re.compile(
+        r"(?:^|[\r\n])[\t ]*⚠\ufe0f?[\t ]+Usage limit reached[\t ]+·[\t ]+"
+        r"limit resets (?P<reset>[^\r\n·]{1,80}?) *· *clau\.de/wrap-up(?=\s|$)"
+    )
+
+    def __init__(self):
+        self.screen = ScreenText()
+        self.detected = False
+
+    @property
+    def text(self):
+        return self.screen.text
+
+    def feed(self, data):
+        if self.detected:
+            return None
+        self.screen.feed(data)
+        match = self.banner.search(self.screen.text)
         if match:
             self.detected = True
             return f"Usage limit reached · resets {match['reset'].strip()}"
         return None
+
+
+class OwnerDialog:
+    """Answer Claude Code's "This session belongs to another account" dialog, which a session
+    resumed on another login can stop at before it sends anything. approve_moves() saves the answer
+    that skips it, but Claude Code does not always offer that answer (it did not for a session whose
+    owner the slot did not know). Picks "Continue, and don't ask again ..." when offered, else
+    "Copy to ... and continue": a copy with a new id, owned by this login, the original left as it
+    was. Keys go in only while the dialog sits idle on screen, and Enter only once the menu has
+    moved its marker in answer to an arrow key, so text that merely shows the dialog (a transcript
+    quoting it) is never answered.
+
+    feed(data) takes the terminal output; step(now, idle) returns the bytes to type, or None. Once
+    done, outcome is ("answered", option) or ("left", reason)."""
+
+    header = re.compile(r"This session belongs to another account[\t\r ]*\n")
+    footer = "enter to confirm"
+    labels = r"Exit Claude Code|Change login|Copy to \S.*? and continue|Continue\b[^\n]*?"
+    option = re.compile(rf"^(❯)?\s*({labels})\s*$")
+    marker = re.compile(rf"❯\s*({labels})[\t\r ]*(?:\n|$)")
+    DOWN, UP, ENTER = b"\x1b[B", b"\x1b[A", b"\r"
+    SETTLE, WAIT, RETRIES = 0.3, 3.0, 1
+
+    def __init__(self):
+        self.screen = ScreenText(keep=16384, columns=True)
+        self.state = "watch"  # watch -> ready <-> wait -> done
+        self.options = self.target = self.selected = self.outcome = None
+        self.moved = False
+        self.fresh = ""
+        self.sent_at = 0
+        self.keys = self.retries = 0
+
+    def feed(self, data):
+        if self.state == "done":
+            return
+        new = self.screen.feed(data)
+        if self.state == "watch":
+            self.parse()
+        elif self.state == "wait":
+            self.fresh += new
+            found = [m[1].strip() for m in self.marker.finditer(self.fresh)]
+            found = [label for label in found if label in self.options]
+            if found and found[-1] != self.selected:
+                self.selected, self.moved, self.state = found[-1], True, "ready"
+
+    def parse(self):
+        starts = [m.end() for m in self.header.finditer(self.screen.text)]
+        if not starts:
+            return
+        body = self.screen.text[starts[-1]:]
+        end = body.find(self.footer)
+        if end < 0:
+            return
+        options, selected, mark = [], None, False
+        for line in body[:end].splitlines():
+            line = line.strip()
+            if line == "❯":  # the marker and its label drawn apart
+                mark = True
+                continue
+            m = self.option.match(line)
+            if m:
+                options.append(m[2].strip())
+                if m[1] or mark:
+                    selected = options[-1]
+            mark = False
+        if not {"Exit Claude Code", "Change login"} <= set(options) or selected is None:
+            return
+        self.options, self.selected = options, selected
+        self.target = next((o for o in options if o.startswith("Continue, and don't ask again")),
+                           next((o for o in options if o.startswith("Copy to ")), None))
+        if self.target:
+            self.state = "ready"
+        else:
+            self.finish("left", "nothing to pick among: " + " / ".join(options))
+
+    def finish(self, how, detail):
+        self.state, self.outcome = "done", (how, detail)
+
+    def step(self, now, idle):
+        if self.state == "wait" and now - self.sent_at > self.WAIT:
+            if self.retries >= self.RETRIES:
+                self.finish("left", f"the menu did not answer the arrow keys (on {self.selected})")
+                return None
+            self.retries += 1  # the key may have come before the menu read input
+            self.state = "ready"
+        if self.state != "ready" or idle < self.SETTLE:
+            return None
+        if self.selected == self.target and self.moved:
+            self.finish("answered", self.target)
+            return self.ENTER
+        if self.keys >= 2 * len(self.options) + 2:
+            self.finish("left", "the menu did not reach the option")
+            return None
+        at, goal = self.options.index(self.selected), self.options.index(self.target)
+        if at == goal:  # already on it: step away and back, so the menu proves it is live
+            key = self.UP if goal > 0 else self.DOWN
+        else:
+            key = self.DOWN if goal > at else self.UP
+        self.keys += 1
+        self.state, self.fresh, self.sent_at = "wait", "", now
+        return key
 
 
 def banner_quoted(transcript_path, since):
@@ -1135,7 +1308,7 @@ def run_terminal(cmd, env, cwd, stop):
             os.execvpe(cmd[0], cmd, env)
         finally:
             os._exit(127)
-    detector = TerminalLimitDetector()
+    detector, dialog, told = TerminalLimitDetector(), OwnerDialog(), False
     account, run = env["CLAUDE_ROTATE_ACCOUNT"], env["CLAUDE_ROTATE_RUN"]
     started = time.time()
     cancelled = False
@@ -1197,6 +1370,17 @@ def run_terminal(cmd, env, cwd, stop):
                     RUNS / f"{run}.session.json", {}).get("session_id"):
                 confirm(pending)
                 pending = None
+            keys = master_open and dialog.step(now, now - last_output)
+            if keys:
+                try:
+                    write_all(master, keys)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+            if dialog.outcome and not told:
+                told = True
+                how, detail = dialog.outcome
+                log_event(run, account, f"owner_dialog_{how}", detail=detail)
             if stop.exists() and not cancelled:
                 stop_at = stop_at or now
                 if term_at is None and now - stop_at >= 1:
@@ -1215,6 +1399,7 @@ def run_terminal(cmd, env, cwd, stop):
                 if data:
                     write_all(output_fd, data)
                     last_output = time.monotonic()
+                    dialog.feed(data)
                     found = detector.feed(data)
                     if found:
                         pending, pending_at = found, last_output

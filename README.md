@@ -113,7 +113,12 @@ for a slot's previous account no longer counts for it.
 - **Sign in again** (token expired, switched email): `claude-rotate account login NAME`.
 - **Run plain `claude` without rotation.** `command claude ...` bypasses the alias.
 - **Resume a session that was moved.** `claude --resume <id>` works on every account because
-  transcripts are shared. The wrapper starts it on whichever account is free.
+  transcripts are shared. The wrapper starts it on whichever account is free, without Claude
+  Code's "This session belongs to another account" question (see
+  [Session owners](#session-owners)).
+- **A session came back under a new id.** Claude Code offered only "Copy to ... and continue" when
+  it moved, so the wrapper took the copy; the original keeps the old id on the account it came
+  from. `owner_dialog_answered` in `events.jsonl` names the choice.
 - **`claude auth`, `claude mcp`, `claude doctor`, ...** Subcommands are not sessions; the wrapper
   runs them on your main login exactly as typed. Add MCP servers there and every account gets
   them. To run one against another account: `CLAUDE_CONFIG_DIR=~/.claude-accounts/accounts/NAME
@@ -241,6 +246,28 @@ launch the wrapper copies
 MCP servers and per-project trust from the main login into the account's `.claude.json`, so a
 resumed session does not stop at the trust dialog.
 
+<a id="session-owners"></a>**Session owners.** Claude Code (2.1.341 and later) writes the login
+that started a session into its transcript (`session-owner`) and can stop a resume by another
+login at "This session belongs to another account" (Exit / Change login / Copy to ... and
+continue, sometimes also "Continue, and don't ask again for ..."). It does not ask every time,
+and the conditions are not documented. Two things keep a moved session going:
+
+- Before every launch the wrapper writes, into the slot's `.claude.json`, what Claude Code itself
+  saves for "Continue, and don't ask again": `approvedAccountMoves["login:<account>:<org>>login:
+  <account>:<org>"]` for every other slot's login, and those logins in `knownAccounts`, so the
+  dialog can name the owner. The main login's `~/.claude.json` gets them too.
+- If the dialog comes up anyway, the PTY proxy answers it: "Continue, and don't ask again ..."
+  when offered (same session), otherwise "Copy to <this login> and continue" (a copy with a new
+  id; the original stays as it was). Keys are sent only while the dialog sits idle on screen, and
+  Enter only after the menu has moved its marker in answer to an arrow key, so a transcript that
+  merely shows the dialog is never answered. When that fails, the dialog is left to you and
+  `owner_dialog_left` is logged.
+
+A `claude -p` resume cannot show the dialog. Where Claude Code would ask, it stops instead and
+names the ways on: choosing "Continue, and don't ask again" once (the saved answer above),
+`--allow-account-switch` (same session) or `--fork-session` (a copy). The wrapper adds neither
+flag.
+
 **Detection.** Three hooks are passed with `--settings` (your own `--settings` is merged, your
 `settings.json` is untouched). `SessionStart` records the parent session id and transcript path.
 `StopFailure` with matcher `rate_limit`, or a `SubagentStop` whose transcript ends in a rate-limit
@@ -352,6 +379,9 @@ Environment variables: `CLAUDE_ROTATE_HOME` (default `~/.claude-accounts`),
 - Detection diagnostics do not contain prompts or captured terminal output. The PTY detector
   keeps only a bounded in-memory text tail; it does not save a terminal recording.
 - Not tested on Windows (uses `fcntl` and POSIX signals).
+- Skipping the session-owner question depends on undocumented Claude Code keys
+  (`approvedAccountMoves`, `knownAccounts`, seen in 2.1.358) and on the dialog's wording and menu
+  drawing; a change there brings the question back until claude-rotate is updated.
 - Per-model usage and the limit check depend on undocumented Claude Code behaviour:
   `claude -p /usage` answering without a model call and saving `cachedUsageUtilization` in
   `.claude.json` (seen in 2.1.353). `account list` reports when no new answer was saved; until one

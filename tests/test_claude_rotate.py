@@ -32,6 +32,28 @@ BANNER = "\r\n ⚠ \x1b[33mUsage limit reached\x1b[0m · limit resets 3:50pm · 
          "\x1b]8;;https://clau.de/wrap-up\x1b\\clau.de/wrap-up\x1b]8;;\x1b\\\r\n"
 
 
+OWNER_OPTIONS = ["Exit Claude Code", "Change login", "Copy to dev@example.com and continue"]
+
+
+def owner_row(options, i, at):
+    return f" \x1b[38;2;177;185;249m❯ \x1b[4G{options[i]}\x1b[m" if i == at else f"   {options[i]}"
+
+
+def owner_screen(options=OWNER_OPTIONS, at=1):
+    """The dialog as Claude Code 2.1.358 draws it (rows as in its trust dialog, words as on screen)."""
+    return ("\r\r\n \x1b[38;2;255;193;7;1mThis session belongs to another account\x1b[m\r\r\n\r\n"
+            " Started as \x1b[15Ganother account\r\r\n Logged in as \x1b[15Gdev@example.com\r\r\n\r\n"
+            + "".join(owner_row(options, i, at) + "\r\r\n" for i in range(len(options)))
+            + "\r\n \x1b[38;2;168;168;168menter to confirm · \x1b[21Gesc to exit\x1b[m\r\r\n").encode()
+
+
+def owner_move(options, old, new):
+    """What Claude Code draws when the marker moves: the two rows that change."""
+    first, second = sorted((old, new))
+    return (f"\x1b[3A\r{owner_row(options, first, new)}\r\r\n"
+            f"{owner_row(options, second, new)}\x1b[2G").encode()
+
+
 def load_module():
     spec = importlib.util.spec_from_loader(
         "claude_rotate", importlib.machinery.SourceFileLoader("claude_rotate", str(SCRIPT)))
@@ -565,6 +587,102 @@ class Helpers(unittest.TestCase):
         self.assertLessEqual(len(detector.text), 8192)
         text = "\x1b[2K\x1b[1G⚠ Usage limit reached · limit resets 3:50pm · clau.de/wrap-up"
         self.assertIn("resets 3:50pm", detector.feed(text.encode()))
+
+    def test_owner_dialog_picks_the_copy_once_the_menu_moves_to_it(self):
+        d = self.m.OwnerDialog()
+        for byte in owner_screen():  # split anywhere, as Ink's writes are
+            d.feed(bytes([byte]))
+        self.assertIsNone(d.step(0, 0.1))  # still drawing
+        self.assertEqual(d.step(0.5, 0.5), d.DOWN)
+        self.assertIsNone(d.step(0.6, 0.5))  # waits for the menu
+        d.feed(owner_move(OWNER_OPTIONS, 1, 2))
+        self.assertEqual(d.step(0.9, 0.4), d.ENTER)
+        self.assertEqual(d.outcome, ("answered", "Copy to dev@example.com and continue"))
+        self.assertIsNone(d.step(5, 5))
+
+    def test_owner_dialog_prefers_continuing_the_session_itself(self):
+        options = OWNER_OPTIONS[:2] + ["Continue, and don't ask again for another account",
+                                       OWNER_OPTIONS[2]]
+        d = self.m.OwnerDialog()
+        d.feed(owner_screen(options))
+        self.assertEqual(d.step(1, 1), d.DOWN)
+        d.feed(owner_move(options, 1, 2))
+        self.assertEqual(d.step(2, 1), d.ENTER)
+        self.assertEqual(d.outcome, ("answered", options[2]))
+
+    def test_owner_dialog_already_on_the_option_steps_away_and_back(self):
+        d = self.m.OwnerDialog()
+        d.feed(owner_screen(at=2))
+        self.assertEqual(d.step(1, 1), d.UP)
+        d.feed(owner_move(OWNER_OPTIONS, 2, 1))
+        self.assertEqual(d.step(2, 1), d.DOWN)
+        d.feed(owner_move(OWNER_OPTIONS, 1, 2))
+        self.assertEqual(d.step(3, 1), d.ENTER)
+
+    def test_owner_dialog_that_does_not_answer_keys_is_never_confirmed(self):
+        d = self.m.OwnerDialog()
+        d.feed(owner_screen())  # e.g. a transcript that quotes it
+        sent = [d.step(t, 1) for t in (1, 2, 4.2, 5, 8)]
+        self.assertEqual(sent, [d.DOWN, None, d.DOWN, None, None])
+        self.assertEqual(d.outcome[0], "left")
+        self.assertNotIn(d.ENTER, sent)
+
+    def test_owner_dialog_leaves_notices_and_other_menus_alone(self):
+        for text in [
+            "This session belongs to another account, so nothing was sent. Send a message to "
+            "choose which account to use.\r\n",
+            "This session belongs to another account. Send a message to see your options.\r\n",
+            owner_screen().decode().replace("enter to confirm", "(more)"),
+            owner_screen().decode().replace("Change login", "Sign in"),
+        ]:
+            with self.subTest(text=text[:60]):
+                d = self.m.OwnerDialog()
+                d.feed(text.encode())
+                self.assertEqual((d.step(1, 1), d.outcome), (None, None))
+        d = self.m.OwnerDialog()
+        d.feed(owner_screen(OWNER_OPTIONS[:2]))
+        self.assertIsNone(d.step(1, 1))
+        self.assertEqual(d.outcome[0], "left")
+
+    def test_approve_moves_lets_every_login_continue_the_others_sessions(self):
+        logins = {"default": ("main@example.com", "uuid-main", "org-main"),
+                  "x1": ("one@example.com", "uuid-one", "org-one"),
+                  "x2": ("one@example.com", "uuid-one", "org-one"),  # the same login twice
+                  "x3": None}  # signed out
+        cfg = {"order": list(logins)}
+        for name, login in logins.items():
+            path = self.m.account_json(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = {"theme": "dark"}
+            if login:
+                data["oauthAccount"] = {"emailAddress": login[0], "accountUuid": login[1],
+                                        "organizationUuid": login[2],
+                                        "organizationName": f"{login[0]}'s Organization"}
+            path.write_text(json.dumps(data))
+            self.addCleanup(path.unlink)
+        x1 = self.m.account_json("x1")
+        x1.write_text(json.dumps({**json.loads(x1.read_text()), "approvedAccountMoves": {"k": True},
+                                  "knownAccounts": {"uuid-main": {"emailAddress": "kept@x"}}}))
+        for name in logins:
+            self.m.approve_moves(name, cfg)
+        main = json.loads(self.m.account_json("default").read_text())
+        self.assertEqual(main["theme"], "dark")
+        self.assertEqual(main["approvedAccountMoves"],
+                         {"login:uuid-one:org-one>login:uuid-main:org-main": True})
+        self.assertEqual(main["knownAccounts"], {"uuid-one": {
+            "emailAddress": "one@example.com",
+            "organizations": {"org-one": "one@example.com's Organization"}}})
+        one = json.loads(x1.read_text())
+        self.assertEqual(one["approvedAccountMoves"],
+                         {"k": True, "login:uuid-main:org-main>login:uuid-one:org-one": True})
+        self.assertEqual(one["knownAccounts"], {"uuid-main": {
+            "emailAddress": "kept@x",
+            "organizations": {"org-main": "main@example.com's Organization"}}})
+        self.assertNotIn("approvedAccountMoves", json.loads(self.m.account_json("x3").read_text()))
+        before = x1.stat().st_mtime_ns
+        time.sleep(0.01)
+        self.m.approve_moves("x1", cfg)
+        self.assertEqual(x1.stat().st_mtime_ns, before)  # nothing new: the file is left alone
 
     def test_merge_into_keeps_every_file_and_the_newer_of_each_pair(self):
         root = Path(self.tmp.name) / "merge"
@@ -1104,6 +1222,60 @@ class EndToEnd(unittest.TestCase):
         second = inv[1]["argv"]
         self.assertEqual(second[second.index("--resume") + 1], detected["session_id"])
         self.assertFalse(list((self.home / "runs").iterdir()))
+
+    def owner_dialog_run(self, **extra):
+        choices = Path(self.tmp.name) / "choices.jsonl"
+        code, output = self.rotate_tty(MOCK_LIMITED="default", MOCK_OWNER_DIALOG="dev",
+                                      MOCK_OWNER_CHOICE=str(choices), **extra)
+        events = [json.loads(line) for line in (self.home / "events.jsonl").read_text().splitlines()]
+        picked = [json.loads(line) for line in choices.read_text().splitlines()] if choices.exists() else []
+        return code, output, picked, [e for e in events if e["event"].startswith("owner_dialog")]
+
+    def test_owner_dialog_on_the_next_account_is_answered_with_a_copy(self):
+        code, output, picked, events = self.owner_dialog_run(MOCK_WAIT="10")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(picked, [{"account": "dev",
+                                   "choice": "Copy to nobody@example.com and continue"}])
+        self.assertEqual([(e["event"], e["detail"]) for e in events],
+                         [("owner_dialog_answered", "Copy to nobody@example.com and continue")])
+        self.assertIn("mock finished", output)
+        inv = self.invocations()
+        self.assertEqual([i["account"] for i in inv], ["default", "dev"])
+        self.assertIn("--resume", inv[1]["argv"])
+
+    def test_owner_dialog_offering_to_continue_keeps_the_session(self):
+        code, output, picked, _ = self.owner_dialog_run(MOCK_WAIT="10", MOCK_OWNER_DIALOG_CONTINUE="1")
+        self.assertEqual(code, 0, output)
+        self.assertEqual([p["choice"] for p in picked],
+                         ["Continue, and don't ask again for another account"])
+
+    def test_owner_dialog_that_ignores_keys_is_left_to_the_user(self):
+        code, output, picked, events = self.owner_dialog_run(MOCK_WAIT="8",
+                                                             MOCK_OWNER_DIALOG_DEAF="1")
+        self.assertEqual(code, 4, output)
+        self.assertEqual(picked, [{"account": "dev", "choice": None}])
+        self.assertEqual([e["event"] for e in events], ["owner_dialog_left"])
+
+    def test_launch_lets_each_login_continue_the_others_sessions(self):
+        main = json.loads((self.shared / ".claude.json").read_text())
+        main["oauthAccount"].update(organizationUuid="org-main")
+        (self.shared / ".claude.json").write_text(json.dumps(main))
+        dev = self.home / "accounts" / "dev" / ".claude.json"
+        dev.write_text(json.dumps({**json.loads(dev.read_text()), "oauthAccount": {
+            "emailAddress": "dev@example.com", "accountUuid": "uuid-dev",
+            "organizationUuid": "org-dev"}}))
+        r = self.rotate(["-p", "hello"], MOCK_LIMITED="default")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([i["account"] for i in self.invocations()], ["default", "dev"])
+        main = json.loads((self.shared / ".claude.json").read_text())
+        self.assertEqual(main["approvedAccountMoves"],
+                         {"login:uuid-dev:org-dev>login:uuid-main:org-main": True})
+        self.assertEqual(main["knownAccounts"]["uuid-dev"]["emailAddress"], "dev@example.com")
+        self.assertEqual(main["theme"], "dark")
+        dev = json.loads(dev.read_text())
+        self.assertEqual(dev["approvedAccountMoves"],
+                         {"login:uuid-main:org-main>login:uuid-dev:org-dev": True})
+        self.assertEqual(dev["knownAccounts"]["uuid-main"]["emailAddress"], "main@example.com")
 
     def test_terminal_normal_text_does_not_rotate(self):
         code, output = self.rotate_tty(MOCK_LIMITED="default", MOCK_NO_TRANSCRIPT_ERROR="1",
