@@ -187,6 +187,24 @@ slot no longer holds, whichever way it got there: a session started before the s
 again, one launched by an older wrapper, or a background session. `CLAUDE_ROTATE_CHECK_LIMITS=0`
 turns the check off; each check is logged as `limits_checked` in `events.jsonl`.
 
+**A limit that ends early is found when it matters.** A limit can end before the time it was
+recorded with: a reset is granted, the plan changes. Only `/usage` shows that. So where a recorded
+limit is about to cost something, the wrapper first has Claude Code fetch `/usage` again for the
+limited accounts whose answer is older than ten minutes, waits for the answer, and decides on what
+it says:
+
+- at a launch, when no account is free, or none has the model free that a resumed session wants
+  back (up to 30 s; the terminal says `asking Claude Code for the usage of ...`);
+- at a limit a hook reports, when no other account is free, or the session would have to go to a
+  fallback model (up to 20 s inside the hook, 30 s after a `claude -p` run). A subagent's limit
+  that is only recorded does not wait, and neither does the terminal banner, whose signal comes
+  from the wrapper's own terminal loop.
+
+The asking is the same detached check as above, so an account is asked at most once in ten
+minutes and any number of sessions wait for one answer. The wait is for the answer, which Claude
+Code saves a second or two after it is asked (it then takes up to a minute to exit), and it ends
+at once when a check finishes without one. Each wait is logged as `limits_rechecked`.
+
 What the bars mean:
 
 - A status-line reading belongs to the account in `CLAUDE_ROTATE_ACCOUNT`, which the wrapper sets
@@ -202,7 +220,8 @@ What the bars mean:
   shows 100 % until that limit ends. The account stays available: the 7-day bar counts every
   model, so it can sit well below 100 % while one model is used up.
 - Several sessions on one account each report what they last heard from the API, so the highest
-  reading of a window wins until the window resets.
+  reading of a window wins until the window resets. A `/usage` answer taken after that reading
+  replaces it, also with a lower number: the usage went down, because a reset was granted.
 - A session started before its slot signed in to another account keeps reporting the old
   account; its readings are filed under that account (see [Quick start](#quick-start)). As a second
   check, while the slot's `/usage` answer names a running window, a status-line reading of another
@@ -342,7 +361,9 @@ running in the background, the wrapper stops it first (`claude agents --json`, t
 The resumed session is the parent, not the subagent that hit a limit. Interrupted background
 work may need to be restarted by that parent; rotation does not preserve live child processes.
 Every account launch gets a different run id so a late hook cannot stop the new account's run.
-If no alternative is free, the limit is still recorded and Claude is left running.
+If no alternative is free, the limit is still recorded and Claude is left running. Such a session
+is not watched: it moves the next time its hooks report the limit (when you send a message, or
+Claude Code retries) and an account is free by then. The terminal banner is read once per launch.
 
 Files:
 

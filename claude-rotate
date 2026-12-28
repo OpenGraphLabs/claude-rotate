@@ -64,6 +64,14 @@ or the hook that recorded it has Claude Code fetch a new answer in a detached pr
 and a limit the answer disproves is dropped. That covers a limit a session reported for a login its
 slot no longer holds, whichever way it got there.
 
+A limit can also end before the time it was recorded with (a reset is granted, the plan changes),
+and only /usage shows that. So where a recorded limit is about to cost something (no account free
+for a launch or for a move, or none with the session's model free) the wrapper first has Claude
+Code fetch /usage again for the limited accounts whose answer is older than ten minutes, waits for
+the answer (a hook up to 20 s, a launch 30 s), and decides on what it says. A terminal banner never waits.
+A session that met its limit while no account was free stays where it is, and moves at the next
+limit its hooks report once one is.
+
 usage:
   claude-rotate [claude args...]              run claude on the first account that is not limited
   claude-rotate account add NAME [--email E] [--no-login]
@@ -195,6 +203,12 @@ SESSION_ENV = ("CLAUDE_ROTATE_ACCOUNT", "CLAUDE_ROTATE_RUN", "CLAUDE_ROTATE_LOGI
                "CLAUDE_BG_BACKEND", "CLAUDE_BG_SOCKET_TOKENS_PATH", "CLAUDE_CODE_OWN_RESTART",
                "CLAUDECODE")
 USAGE_TIMEOUT = 90
+# How long a launch or a move waits for a /usage answer when no account is free on record, and how
+# long a hook does: its own timeout is 30 s (hook_settings), and running sessions keep the one they
+# got. Claude Code saves the answer a second or two after it is asked, then takes up to a minute
+# more to exit, so the wait is for the answer.
+RECHECK_TIMEOUT = 30
+HOOK_RECHECK_TIMEOUT = 20
 # `claude -p /usage` without MCP servers, user settings (hooks, plugins) or a saved session: about
 # 11 s instead of 14, and nothing left behind.
 USAGE_COMMAND = ["-p", "/usage", "--output-format", "json", "--no-session-persistence",
@@ -741,6 +755,18 @@ def switch_for(cfg, state, account, now, model, model_switch=True, current=None,
     return (nxt, None) if nxt else None
 
 
+def limited_accounts(cfg, state, now, but=None):
+    """Accounts other than `but` with a limit of any kind on record."""
+    return [a for a in usable(cfg)
+            if a != but and (limited_until(state, a) > now or active_models(state, a, now))]
+
+
+def keeps_model(target, own):
+    """True when switch_for()'s answer leaves the session on the model it wants: `own` for a session
+    on a fallback, else the one it runs on. Anything less is worth a new look at /usage first."""
+    return bool(target) and target[1] == (own or None)
+
+
 def fmt_time(ts):
     return datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
 
@@ -756,18 +782,39 @@ def log_event(run, account, event, **fields):
 
 
 def signal_limit(account, run, message, source):
-    """Persist evidence before asking the parent to stop. First signal per launch wins, except that
-    a subagent's limit on a model with a fallback is only recorded and leaves the parent running."""
+    """Persist evidence before asking the parent to stop. The first signal of a launch that asks for
+    a stop wins, except that a subagent's limit on a model with a fallback is only recorded and
+    leaves the parent running. A hook that finds no account on record where the session keeps its
+    model has /usage asked again first (recheck_limits) and decides on what that says. The wait is
+    outside the run's lock, and a terminal banner never waits: its signal comes from the wrapper's
+    own terminal loop, which has to go on forwarding."""
     RUNS.mkdir(parents=True, exist_ok=True)
+    limited = decide_limit(account, run, message, source, defer=source != "terminal_banner")
+    if limited:
+        recheck_limits(limited, HOOK_RECHECK_TIMEOUT, quiet=True)
+        decide_limit(account, run, message, source, defer=False)
+
+
+def decide_limit(account, run, message, source, defer):
+    """Record a limit and ask the wrapper to stop when the session can go on elsewhere. With
+    `defer`, a limit that leaves no such place on record is recorded and its evidence held, and
+    the accounts worth asking /usage about are returned for the caller to decide again."""
     with open(RUNS / f"{run}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         evidence_file, session_file = RUNS / f"{run}.limit.json", RUNS / f"{run}.session.json"
+        stop_file = RUNS / f"{run}.stop"
         # A wrapper older than per-launch run ids keeps one run id and never deletes this file, so
         # evidence older than the latest SessionStart is from an earlier launch and does not count.
-        if evidence_file.exists() and (not session_file.exists()
-                                       or evidence_file.stat().st_mtime >= session_file.stat().st_mtime):
+        # Nor does a hook's evidence that asked for no stop, because no account was free then: one
+        # may be free by now, and the session's next limit is the moment to move it. A banner adds
+        # nothing to evidence a hook left: it names no window and no model.
+        if evidence_file.exists() and (
+                not session_file.exists()
+                or evidence_file.stat().st_mtime >= session_file.stat().st_mtime) and (
+                source == "terminal_banner" or stop_file.exists()
+                or read_json(evidence_file, {}).get("stop")):
             log_event(run, account, "limit_ignored", source=source, reason="already_signalled")
-            return
+            return None
         now, cfg = time.time(), load_config()
         # Hooks always run this file, but a wrapper started before model fallbacks keeps its old
         # code: asking it to stop for a model switch would end the session instead.
@@ -786,9 +833,18 @@ def signal_limit(account, run, message, source):
 
         def record(state):
             model, until = record_limit(state if owner else {}, owner or account, message, now, cfg)
-            return model, until, switch_for(cfg, state, account, now, model, model_switch, current, own)
+            return (model, until,
+                    switch_for(cfg, state, account, now, model, model_switch, current, own),
+                    limited_accounts(cfg, state, now, account))
 
-        model, until, target = with_state(record)
+        model, until, target, limited = with_state(record)
+        recorded_only = bool(source == "SubagentStop" and model_switch and model
+                             and cfg["model_fallbacks"].get(model))
+        evidence = {"account": account, "message": message[:1000], "source": source,
+                    "recorded_at": now, "model": model, "limited_until": until, "stop": False}
+        if defer and limited and not recorded_only and not keeps_model(target, own):
+            write_json(evidence_file, evidence)
+            return limited
         log_event(run, account, "limit_detected", source=source, model=model,
                   limited_until=until, session_id=session.get("session_id"),
                   next_account=target and target[0], next_model=target and target[1])
@@ -796,16 +852,16 @@ def signal_limit(account, run, message, source):
         if not model_switch and model and cfg["model_fallbacks"].get(model):
             log_event(run, account, "old_wrapper", reason="no_model_switch",
                       withheld=cfg["model_fallbacks"][model])
-        if source == "SubagentStop" and model_switch and model and cfg["model_fallbacks"].get(model):
+        if recorded_only:
             log_event(run, account, "rotation_skipped", reason="subagent_model_limit")
-            return
-        evidence = {"account": account, "message": message[:1000], "source": source,
-                    "recorded_at": now, "model": model, "limited_until": until}
+            return None
+        evidence["stop"] = bool(target and session.get("session_id"))
         write_json(evidence_file, evidence)
-        if target and session.get("session_id"):
-            (RUNS / f"{run}.stop").touch()
+        if evidence["stop"]:
+            stop_file.touch()
         elif not session.get("session_id"):
             log_event(run, account, "rotation_skipped", reason="missing_session")
+        return None
 
 
 def background_limit(account, run, message, source):
@@ -1502,11 +1558,21 @@ def cmd_run(args):
         drop_fallback(resumed)
         own = None
 
+    def blocked(state):
+        """The accounts to ask /usage about first: all with a limit on record when none is free, or
+        none has the model free that this session wants back."""
+        free, want = [a for a in usable(cfg) if limited_until(state, a) <= now], model_family(own)
+        if free and not (want and all(model_limited_until(state, a, want) > now for a in free)):
+            return []
+        return limited_accounts(cfg, state, now)
+
     def first(state):
         account = pick_first(cfg, state, now, model_family(own))
         return account, bool(own) and limited_until(state, account) <= now and (
             model_limited_until(state, account, model_family(own)) <= now)
 
+    recheck_limits(with_state(blocked), RECHECK_TIMEOUT)
+    now = time.time()
     account, returned = with_state(first)
     if returned:
         # The note stays until the session answers on its model, so a launch that fails loses nothing.
@@ -1556,12 +1622,19 @@ def cmd_run(args):
                 else:
                     model, until = record_limit(state if owner else {}, owner or account, message,
                                                 now, cfg)
-                return model, until, switch_for(cfg, state, account, now, model, current=current,
-                                                own=own)
+                return (model, until,
+                        switch_for(cfg, state, account, now, model, current=current, own=own),
+                        limited_accounts(cfg, state, now, account))
 
-            model, until, target = with_state(record)
+            model, until, target, limited = with_state(record)
             info(f"{account} hit its {model.title() + ' ' if model else 'usage '}limit "
                  f"(free again around {fmt_time(until)})")
+            moving = not cancelled and session and (stopped or printing)
+            if moving and limited and not keeps_model(target, own):
+                recheck_limits(limited, RECHECK_TIMEOUT)
+                now = time.time()
+                target = with_state(lambda state: switch_for(
+                    cfg, state, account, now, model, current=current, own=own))
             # Explicit termination must not restart the user's session.
             if cancelled or not session or not target or not (stopped or printing):
                 if not target:
@@ -1720,11 +1793,13 @@ def limit_window(limit, now):
 
 
 def window_reading(stored, answer, now):
-    """What a window's bar shows: the statusLine reading or the /usage answer's, the higher one of
-    the running window (usage only grows within a window), or None. While /usage names a running
-    window, a stored reading of another window is another login's and does not count."""
+    """What a window's bar shows: the statusLine reading or the /usage answer's, or None. Of the
+    running window it is the higher one (usage grows within a window), unless the statusLine
+    reading was taken before the answer: then the answer is what the API said last, and a lower
+    number means the usage went down (a reset was granted). While /usage names a running window, a
+    stored reading of another window is another login's and does not count."""
     if answer and answer["resets_at"] > now:
-        if stored and same_window(stored, answer):
+        if stored and same_window(stored, answer) and stored["read_at"] >= answer["read_at"]:
             return max(stored, answer, key=lambda r: (r["used_percentage"], r["read_at"]))
         return answer
     return stored if stored and stored["resets_at"] > now else None
@@ -1778,7 +1853,8 @@ def own_usage(data):
 def refresh_usage(names):
     """Have Claude Code fetch each account's /usage answer again, all at once (about 11 s): a local
     command, so no model call and no quota spent. Claude Code saves the answer in the slot's
-    .claude.json, where cached_usage() reads it."""
+    .claude.json, where cached_usage() reads it. The caller may run inside a session: that session's
+    own variables stay behind."""
     if not names:
         return
     info(f"asking Claude Code for the usage of {', '.join(names)}")
@@ -1786,8 +1862,9 @@ def refresh_usage(names):
     before = {name: (slot(name)[1] or {}).get("read_at", 0) for name in names}
     for name in names:
         prepare_account(name)
+        env = {k: v for k, v in account_env(name).items() if k not in SESSION_ENV}
         runs.append((name, subprocess.Popen(
-            [claude, *USAGE_COMMAND], env=account_env(name), cwd=HOME, stdin=subprocess.DEVNULL,
+            [claude, *USAGE_COMMAND], env=env, cwd=HOME, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
     deadline = time.monotonic() + USAGE_TIMEOUT
     for name, proc in runs:
@@ -1819,37 +1896,55 @@ def unchecked(state, now):
     return names
 
 
+def ask_usage(names, now):
+    """Start a detached check (`__verify`, about 11 s and more) for each of `names`: it has Claude
+    Code fetch the account's /usage answer and logs what is left of its limits. Once per account
+    every USAGE_MAX_AGE seconds, so a failing /usage is not asked again on every status line.
+    Returns the accounts asked."""
+    asked = []
+    VERIFY.mkdir(parents=True, exist_ok=True)
+    with open(VERIFY / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for name in names:
+            marker = VERIFY / name
+            if marker.exists() and now - marker.stat().st_mtime < USAGE_MAX_AGE:
+                continue
+            marker.touch()
+            subprocess.Popen([sys.executable, SELF, "__verify", name], cwd=HOME,
+                             env={k: v for k, v in os.environ.items() if k not in SESSION_ENV},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            asked.append(name)
+    return asked
+
+
 def verify_limits():
     """Have each account with an unchecked limit fetch a new /usage answer, in a detached process
-    (about 11 s) that then applies it: a limit the answer disproves is dropped. Once per account
-    every USAGE_MAX_AGE seconds, so a failing /usage is not asked again on every status line. Never
-    raises: it runs in hooks and the status line, which must go on regardless. Off with
-    CLAUDE_ROTATE_CHECK_LIMITS=0."""
+    that then applies it: a limit the answer disproves is dropped. Never raises: it runs in hooks
+    and the status line, which must go on regardless. Off with CLAUDE_ROTATE_CHECK_LIMITS=0."""
     if os.environ.get("CLAUDE_ROTATE_CHECK_LIMITS") == "0":
         return
     try:
         now = time.time()
         names = unchecked(read_json(STATE, {}), now)
-        if not names:
-            return
-        VERIFY.mkdir(parents=True, exist_ok=True)
-        with open(VERIFY / ".lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            for name in names:
-                marker = VERIFY / name
-                if marker.exists() and now - marker.stat().st_mtime < USAGE_MAX_AGE:
-                    continue
-                marker.touch()
-                subprocess.Popen([sys.executable, SELF, "__verify", name], cwd=HOME,
-                                 env={k: v for k, v in os.environ.items() if k not in SESSION_ENV},
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        if names:
+            ask_usage(names, now)
     except (OSError, ValueError) as e:
         log_event(None, None, "verify_failed", error=str(e)[:200])
 
 
+def verify_done(name):
+    """The file a detached check touches once Claude Code has exited, answer or none. Account names
+    do not start with a dot, so it is never taken for the marker of another account."""
+    return VERIFY / f".done.{name}"
+
+
 def cmd_verify(name):
-    refresh_usage([name])
+    try:
+        refresh_usage([name])
+    finally:
+        VERIFY.mkdir(parents=True, exist_ok=True)
+        verify_done(name).touch()
     now = time.time()
 
     def left(state):
@@ -1859,6 +1954,49 @@ def cmd_verify(name):
     log_event(None, name, "limits_checked", answered=(slot(name)[1] or {}).get("read_at"),
               limited_until=until if until > now else None, models=models)
     return 0
+
+
+def recheck_limits(names, timeout, quiet=False):
+    """Have /usage asked again, now, for those of `names` whose saved answer is older than
+    USAGE_MAX_AGE, and wait for the answers, which with_state() then applies: the caller decides
+    again afterwards. A limit can end before the time it was recorded with (a reset is granted, the
+    plan changes) and only /usage shows that, so this runs where a recorded limit is about to cost
+    something: no account free for a launch or a move, or none with the session's model free. The
+    asking is the detached check's (ask_usage), once per account every USAGE_MAX_AGE seconds; any
+    number of callers wait for the same answer, each until its own deadline, and none for a check
+    that ended without one. Never raises: it runs in hooks. Off with CLAUDE_ROTATE_CHECK_LIMITS=0."""
+    if not names or os.environ.get("CLAUDE_ROTATE_CHECK_LIMITS") == "0":
+        return
+    deadline = time.monotonic() + timeout
+
+    def mtime(path):
+        try:
+            return path.stat().st_mtime
+        except FileNotFoundError:
+            return 0
+
+    def awaited(name):
+        """True while the account's answer is old and a check of it is still running."""
+        login, usage = slot(name)
+        if not login or (usage or {}).get("read_at", 0) >= time.time() - USAGE_MAX_AGE:
+            return False
+        asked = mtime(VERIFY / name)
+        return mtime(verify_done(name)) < asked and time.time() - asked < USAGE_TIMEOUT + 10
+
+    try:
+        old = [n for n in names if slot(n)[0] and (slot(n)[1] or {}).get("read_at", 0)
+               < time.time() - USAGE_MAX_AGE]
+        asked = ask_usage(old, time.time())
+        waiting = [n for n in old if awaited(n)]
+        if waiting and not quiet:
+            info(f"asking Claude Code for the usage of {', '.join(waiting)}")
+        while time.monotonic() < deadline and any(awaited(n) for n in waiting):
+            time.sleep(0.2)
+        if asked:
+            log_event(None, None, "limits_rechecked", asked=asked,
+                      waited=round(timeout - (deadline - time.monotonic()), 1))
+    except Exception as e:  # whatever a check runs into, the hook goes on to record its limit
+        log_event(None, None, "verify_failed", error=f"{type(e).__name__}: {e}"[:200])
 
 
 def cmd_list(refresh=True):
