@@ -370,6 +370,28 @@ class Helpers(unittest.TestCase):
         self.assertEqual([e["reason"] for e in events if e["run"] == run and e["event"] == "limit_ignored"],
                          ["already_signalled"])
 
+    def test_hook_signals_again_after_a_limit_that_found_no_free_account(self):
+        (self.m.ACCOUNTS / "a").mkdir(parents=True, exist_ok=True)
+        cfg = {**self.m.DEFAULTS, "order": ["default", "a"]}
+        run = "waited"
+        self.m.write_json(self.m.RUNS / f"{run}.session.json", {"session_id": "s"})
+        self.m.write_json(self.m.STATE, {"a": {"limited_until": 10**12}})
+        env = {"CLAUDE_ROTATE_MODEL_SWITCH": "1", "CLAUDE_ROTATE_CHECK_LIMITS": "0"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "load_config", lambda: cfg):
+            self.m.signal_limit("default", run, LIMIT_TEXT, "StopFailure")
+            self.assertFalse((self.m.RUNS / f"{run}.stop").exists())
+            self.assertFalse(self.m.read_json(self.m.RUNS / f"{run}.limit.json", {})["stop"])
+            # The other account is free by the time the session meets its limit again.
+            self.m.write_json(self.m.STATE, {})
+            self.m.signal_limit("default", run, LIMIT_TEXT, "StopFailure")
+        self.assertTrue((self.m.RUNS / f"{run}.stop").exists())
+        self.assertTrue(self.m.read_json(self.m.RUNS / f"{run}.limit.json", {})["stop"])
+        events = [json.loads(line) for line in (self.m.HOME / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["next_account"] for e in events
+                          if e["run"] == run and e["event"] == "limit_detected"], [None, "a"])
+        self.assertEqual([e for e in events if e["run"] == run and e["event"] == "limit_ignored"], [])
+        self.m.STATE.unlink()
+
     def test_account_move_switches_when_session_model_is_limited_there(self):
         cfg = {"order": ["default", "a"], "model_fallbacks": {"fable": "claude-opus-5-5"}}
         (self.m.ACCOUNTS / "a").mkdir(parents=True, exist_ok=True)

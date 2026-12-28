@@ -64,6 +64,9 @@ or the hook that recorded it has Claude Code fetch a new answer in a detached pr
 and a limit the answer disproves is dropped. That covers a limit a session reported for a login its
 slot no longer holds, whichever way it got there.
 
+A session that met its limit while no account was free stays where it is, and moves at its next
+limit once one is.
+
 usage:
   claude-rotate [claude args...]              run claude on the first account that is not limited
   claude-rotate account add NAME [--email E] [--no-login]
@@ -762,10 +765,15 @@ def signal_limit(account, run, message, source):
     with open(RUNS / f"{run}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         evidence_file, session_file = RUNS / f"{run}.limit.json", RUNS / f"{run}.session.json"
+        stop_file = RUNS / f"{run}.stop"
         # A wrapper older than per-launch run ids keeps one run id and never deletes this file, so
         # evidence older than the latest SessionStart is from an earlier launch and does not count.
-        if evidence_file.exists() and (not session_file.exists()
-                                       or evidence_file.stat().st_mtime >= session_file.stat().st_mtime):
+        # Nor does evidence that asked for no stop, because no account was free then: one may be
+        # free by now, and the session's next limit is the moment to move it.
+        if evidence_file.exists() and (
+                not session_file.exists()
+                or evidence_file.stat().st_mtime >= session_file.stat().st_mtime) and (
+                stop_file.exists() or read_json(evidence_file, {}).get("stop")):
             log_event(run, account, "limit_ignored", source=source, reason="already_signalled")
             return
         now, cfg = time.time(), load_config()
@@ -799,11 +807,12 @@ def signal_limit(account, run, message, source):
         if source == "SubagentStop" and model_switch and model and cfg["model_fallbacks"].get(model):
             log_event(run, account, "rotation_skipped", reason="subagent_model_limit")
             return
+        stop = bool(target and session.get("session_id"))
         evidence = {"account": account, "message": message[:1000], "source": source,
-                    "recorded_at": now, "model": model, "limited_until": until}
+                    "recorded_at": now, "model": model, "limited_until": until, "stop": stop}
         write_json(evidence_file, evidence)
-        if target and session.get("session_id"):
-            (RUNS / f"{run}.stop").touch()
+        if stop:
+            stop_file.touch()
         elif not session.get("session_id"):
             log_event(run, account, "rotation_skipped", reason="missing_session")
 

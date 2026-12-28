@@ -342,7 +342,9 @@ running in the background, the wrapper stops it first (`claude agents --json`, t
 The resumed session is the parent, not the subagent that hit a limit. Interrupted background
 work may need to be restarted by that parent; rotation does not preserve live child processes.
 Every account launch gets a different run id so a late hook cannot stop the new account's run.
-If no alternative is free, the limit is still recorded and Claude is left running.
+If no alternative is free, the limit is still recorded and Claude is left running. Such a session
+is not watched: it moves the next time it meets its limit (when you send a message, or Claude Code
+retries) and an account is free by then.
 
 Files:
 
