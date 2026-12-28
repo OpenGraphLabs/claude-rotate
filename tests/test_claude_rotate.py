@@ -1433,14 +1433,92 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(lines[4].startswith(f"{indent}5h  {'█' * 7}{'░' * 13}   35%"), lines)
         self.assertTrue(lines[5].startswith(f"{indent}7d  {'█' * 16}{'░' * 4}   81%"), lines)
 
-    def usage_answer(self, weekly, fable=None, hours=48):
+    def usage_answer(self, weekly, fable=None, hours=48, email="main@example.com"):
         resets = (datetime.now(ZoneInfo("UTC")) + timedelta(hours=hours)).replace(
             minute=0, second=0, microsecond=0)
         limits = [] if fable is None else [{"kind": "weekly_scoped", "percent": fable,
                                             "resets_at": resets.isoformat(), "scope_key": "fable"}]
-        return resets.timestamp(), json.dumps({"main@example.com": {
+        return resets.timestamp(), json.dumps({email: {
             "five_hour": None, "seven_day": {"utilization": weekly, "resets_at": resets.isoformat()},
             "limits": limits}})
+
+    def save_answer(self, path, email, weekly, fable=None, age=3600):
+        """Put a /usage answer taken `age` seconds ago in a slot's .claude.json, as Claude Code does."""
+        data = json.loads(path.read_text())
+        _, answers = self.usage_answer(weekly, fable, email=email)
+        data["cachedUsageUtilization"] = {
+            "fetchedAtMs": (time.time() - age) * 1000,
+            "accountUuid": data["oauthAccount"]["accountUuid"],
+            "utilization": json.loads(answers)[email]}
+        path.write_text(json.dumps(data))
+
+    def wait_for_checks(self, count):
+        """Wait for the detached /usage checks, so none outlives the test's directory."""
+        deadline = time.monotonic() + 20
+        while (self.home / "events.jsonl").read_text().count('"limits_checked"') < count:
+            self.assertLess(time.monotonic(), deadline, "a limit was not checked")
+            time.sleep(0.2)
+
+    def test_a_move_asks_usage_again_before_giving_up(self):
+        # dev's week was full an hour ago by /usage; its limit has ended early since (a reset).
+        self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="dev@example.com")
+        dev = self.home / "accounts" / "dev" / ".claude.json"
+        self.save_answer(dev, "dev@example.com", 100)
+        self.assertIn("limited until", self.rotate(["account", "list", "--cached"]).stdout.splitlines()[3])
+        _, usage = self.usage_answer(40, email="dev@example.com")
+        self.log.unlink(missing_ok=True)
+        r = self.rotate(["-p", "x"], MOCK_LIMITED="default", MOCK_USAGE=usage,
+                        CLAUDE_ROTATE_CHECK_LIMITS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("resuming session", r.stderr)
+        self.assertNotIn("no other account is free", r.stderr)
+        runs = [i for i in self.invocations() if i["argv"][:2] != ["-p", "/usage"]]
+        self.assertEqual([i["account"] for i in runs], ["default", "dev"])
+        self.assertNotIn("limited_until", self.state()["dev"])
+        # The session's own variables stay behind when a hook asks.
+        self.assertTrue(self.usage_calls())
+        self.assertEqual({i["run"] for i in self.usage_calls()}, {None})
+        events = [json.loads(l) for l in (self.home / "events.jsonl").read_text().splitlines()]
+        self.assertTrue([e for e in events if e["event"] == "limits_checked" and e.get("recheck")
+                         and e["account"] == "dev" and e["limited_until"] is None])
+        self.wait_for_checks(2)  # dev's, and the detached one of default's new limit
+
+    def all_limited(self, age):
+        """default's week was full by a /usage answer `age` seconds old; dev has a limit on record."""
+        self.save_answer(self.shared / ".claude.json", "main@example.com", 100, age=age)
+        (self.home / "state.json").write_text(json.dumps(
+            {"dev": {"limited_until": time.time() + 7 * 86400}}))
+
+    def usage_calls(self):
+        return [i for i in self.invocations() if i["argv"][:2] == ["-p", "/usage"]]
+
+    def test_a_launch_asks_usage_again_when_no_account_is_free(self):
+        self.all_limited(3600)
+        _, usage = self.usage_answer(53, fable=0)
+        r = self.rotate(["-p", "x"], MOCK_USAGE=usage, CLAUDE_ROTATE_CHECK_LIMITS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("asking Claude Code for the usage of default", r.stderr)
+        self.assertNotIn("every account is limited", r.stderr)
+        self.assertEqual(len(self.usage_calls()), 1)  # dev is not signed in: nothing to ask
+        runs = [i for i in self.invocations() if i["argv"][:2] != ["-p", "/usage"]]
+        self.assertEqual([i["account"] for i in runs], ["default"])
+        self.assertNotIn("limited_until", self.state()["default"])
+
+    def test_usage_that_gives_no_answer_is_asked_once_in_ten_minutes(self):
+        self.all_limited(3600)
+        r = self.rotate(["-p", "x"], CLAUDE_ROTATE_CHECK_LIMITS="1")  # MOCK_USAGE has no answer
+        self.assertIn("asking Claude Code for the usage of default", r.stderr)
+        self.assertIn("every account is limited", r.stderr)
+        r = self.rotate(["-p", "x"], CLAUDE_ROTATE_CHECK_LIMITS="1")
+        self.assertNotIn("asking Claude Code", r.stderr)
+        self.assertIn("every account is limited", r.stderr)
+        self.assertEqual(len(self.usage_calls()), 1)
+
+    def test_a_usage_answer_of_the_last_ten_minutes_is_not_asked_for_again(self):
+        self.all_limited(60)
+        r = self.rotate(["-p", "x"], CLAUDE_ROTATE_CHECK_LIMITS="1")
+        self.assertIn("every account is limited", r.stderr)
+        self.assertEqual(self.usage_calls(), [])
 
     def test_list_asks_claude_code_for_usage_and_shows_model_bars(self):
         _, usage = self.usage_answer(64, fable=100)

@@ -187,6 +187,19 @@ slot no longer holds, whichever way it got there: a session started before the s
 again, one launched by an older wrapper, or a background session. `CLAUDE_ROTATE_CHECK_LIMITS=0`
 turns the check off; each check is logged as `limits_checked` in `events.jsonl`.
 
+**A limit that ends early is found when it matters.** A limit can end before the time it was
+recorded with: a reset is granted, the plan changes. Only `/usage` shows that. So where a recorded
+limit is about to cost something, the wrapper first has Claude Code fetch `/usage` again for the
+limited accounts whose answer is older than ten minutes, waits for it, and decides on what it says:
+
+- at a launch, when no account is free, or none has the model free that a resumed session wants
+  back (up to 30 s; the terminal says `asking Claude Code for the usage of ...`);
+- at a limit, when no other account is free, or the session would have to go to a fallback model
+  (up to 20 s inside the hook, 30 s after a `claude -p` run).
+
+An account is asked at most once in ten minutes, so a `/usage` that gives no answer costs one wait.
+These checks are logged as `limits_checked` with `"recheck": true`.
+
 What the bars mean:
 
 - A status-line reading belongs to the account in `CLAUDE_ROTATE_ACCOUNT`, which the wrapper sets
