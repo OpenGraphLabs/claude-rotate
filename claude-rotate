@@ -1729,11 +1729,13 @@ def limit_window(limit, now):
 
 
 def window_reading(stored, answer, now):
-    """What a window's bar shows: the statusLine reading or the /usage answer's, the higher one of
-    the running window (usage only grows within a window), or None. While /usage names a running
-    window, a stored reading of another window is another login's and does not count."""
+    """What a window's bar shows: the statusLine reading or the /usage answer's, or None. Of the
+    running window it is the higher one (usage grows within a window), unless the statusLine
+    reading was taken before the answer: then the answer is what the API said last, and a lower
+    number means the usage went down (a reset was granted). While /usage names a running window, a
+    stored reading of another window is another login's and does not count."""
     if answer and answer["resets_at"] > now:
-        if stored and same_window(stored, answer):
+        if stored and same_window(stored, answer) and stored["read_at"] >= answer["read_at"]:
             return max(stored, answer, key=lambda r: (r["used_percentage"], r["read_at"]))
         return answer
     return stored if stored and stored["resets_at"] > now else None

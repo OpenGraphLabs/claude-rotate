@@ -540,6 +540,9 @@ class Helpers(unittest.TestCase):
         self.assertEqual(self.m.window_reading(theirs, answer, 100), answer)
         self.assertEqual(self.m.window_reading(same, answer, 100), same)
         self.assertEqual(self.m.window_reading({**same, "used_percentage": 60}, answer, 100), answer)
+        # A higher reading from before the answer: the usage went down since (a reset was granted).
+        self.assertEqual(self.m.window_reading({**same, "used_percentage": 99, "read_at": 80},
+                                               answer, 100), answer)
         self.assertEqual(self.m.window_reading(theirs, None, 100), theirs)
         # The answer's window has reset since: the statusLine reading of the new window counts.
         self.assertEqual(self.m.window_reading(theirs, answer, 600), theirs)

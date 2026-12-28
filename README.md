@@ -202,7 +202,8 @@ What the bars mean:
   shows 100 % until that limit ends. The account stays available: the 7-day bar counts every
   model, so it can sit well below 100 % while one model is used up.
 - Several sessions on one account each report what they last heard from the API, so the highest
-  reading of a window wins until the window resets.
+  reading of a window wins until the window resets. A `/usage` answer taken after that reading
+  replaces it, also with a lower number: the usage went down, because a reset was granted.
 - A session started before its slot signed in to another account keeps reporting the old
   account; its readings are filed under that account (see [Quick start](#quick-start)). As a second
   check, while the slot's `/usage` answer names a running window, a status-line reading of another
