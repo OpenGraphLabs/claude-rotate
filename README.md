@@ -190,7 +190,8 @@ turns the check off; each check is logged as `limits_checked` in `events.jsonl`.
 **A limit that ends early is found when it matters.** A limit can end before the time it was
 recorded with: a reset is granted, the plan changes. Only `/usage` shows that. So where a recorded
 limit is about to cost something, the wrapper first has Claude Code fetch `/usage` again for the
-limited accounts whose answer is older than ten minutes, waits for it, and decides on what it says:
+limited accounts whose answer is older than ten minutes, waits for the answer, and decides on what
+it says:
 
 - at a launch, when no account is free, or none has the model free that a resumed session wants
   back (up to 30 s; the terminal says `asking Claude Code for the usage of ...`);
@@ -199,8 +200,10 @@ limited accounts whose answer is older than ten minutes, waits for it, and decid
   that is only recorded does not wait, and neither does the terminal banner, whose signal comes
   from the wrapper's own terminal loop.
 
-An account is asked at most once in ten minutes, so a `/usage` that gives no answer costs one wait.
-These checks are logged as `limits_checked` with `"recheck": true`.
+The asking is the same detached check as above, so an account is asked at most once in ten
+minutes and any number of sessions wait for one answer. The wait is for the answer, which Claude
+Code saves a second or two after it is asked (it then takes up to a minute to exit), and it ends
+at once when a check finishes without one. Each wait is logged as `limits_rechecked`.
 
 What the bars mean:
 

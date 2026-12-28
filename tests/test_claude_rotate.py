@@ -392,6 +392,13 @@ class Helpers(unittest.TestCase):
         self.assertEqual([e for e in events if e["run"] == run and e["event"] == "limit_ignored"], [])
         self.m.STATE.unlink()
 
+    def test_keeps_model_tells_a_move_that_needs_no_second_look(self):
+        self.assertFalse(self.m.keeps_model(None, None))
+        self.assertTrue(self.m.keeps_model(("a", None), None))
+        self.assertFalse(self.m.keeps_model(("a", "claude-opus-5-5"), None))  # a fallback
+        self.assertTrue(self.m.keeps_model(("a", "claude-fable-5-2"), "claude-fable-5-2"))
+        self.assertFalse(self.m.keeps_model(("a", None), "claude-fable-5-2"))  # stays on the fallback
+
     def test_a_banner_leaves_a_hooks_evidence_alone(self):
         # The banner of a limit a hook already reported names no window: it must not replace the
         # record that a later /usage answer can end.
@@ -1523,10 +1530,25 @@ class EndToEnd(unittest.TestCase):
         # The session's own variables stay behind when a hook asks.
         self.assertTrue(self.usage_calls())
         self.assertEqual({i["run"] for i in self.usage_calls()}, {None})
+        self.wait_for_checks(2)  # dev's, and the one of default's new limit
         events = [json.loads(l) for l in (self.home / "events.jsonl").read_text().splitlines()]
-        self.assertTrue([e for e in events if e["event"] == "limits_checked" and e.get("recheck")
+        self.assertTrue([e for e in events if e["event"] == "limits_checked"
                          and e["account"] == "dev" and e["limited_until"] is None])
-        self.wait_for_checks(2)  # dev's, and the detached one of default's new limit
+        self.assertEqual([e["asked"] for e in events if e["event"] == "limits_rechecked"], [["dev"]])
+
+    def test_a_print_run_asks_usage_again_after_it_exits(self):
+        # No hook reported the limit: the wrapper finds it in the transcript once the run is over.
+        self.rotate(["account", "login", "dev"], MOCK_LOGIN_EMAIL="dev@example.com")
+        self.save_answer(self.home / "accounts" / "dev" / ".claude.json", "dev@example.com", 100)
+        _, usage = self.usage_answer(40, email="dev@example.com")
+        self.log.unlink(missing_ok=True)
+        r = self.rotate(["-p", "x"], MOCK_LIMITED="default", MOCK_USAGE=usage, MOCK_NO_STOP_HOOK="1",
+                        CLAUDE_ROTATE_CHECK_LIMITS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("asking Claude Code for the usage of dev", r.stderr)
+        runs = [i for i in self.invocations() if i["argv"][:2] != ["-p", "/usage"]]
+        self.assertEqual([i["account"] for i in runs], ["default", "dev"])
+        self.wait_for_checks(1)
 
     def all_limited(self, age):
         """default's week was full by a /usage answer `age` seconds old; dev has a limit on record."""
@@ -1548,16 +1570,21 @@ class EndToEnd(unittest.TestCase):
         runs = [i for i in self.invocations() if i["argv"][:2] != ["-p", "/usage"]]
         self.assertEqual([i["account"] for i in runs], ["default"])
         self.assertNotIn("limited_until", self.state()["default"])
+        self.wait_for_checks(1)
 
     def test_usage_that_gives_no_answer_is_asked_once_in_ten_minutes(self):
         self.all_limited(3600)
+        started = time.monotonic()
         r = self.rotate(["-p", "x"], CLAUDE_ROTATE_CHECK_LIMITS="1")  # MOCK_USAGE has no answer
         self.assertIn("asking Claude Code for the usage of default", r.stderr)
         self.assertIn("every account is limited", r.stderr)
+        self.wait_for_checks(1)
         r = self.rotate(["-p", "x"], CLAUDE_ROTATE_CHECK_LIMITS="1")
         self.assertNotIn("asking Claude Code", r.stderr)
         self.assertIn("every account is limited", r.stderr)
         self.assertEqual(len(self.usage_calls()), 1)
+        # Neither launch waits out its 30 s for a check that has ended without an answer.
+        self.assertLess(time.monotonic() - started, 20)
 
     def test_a_usage_answer_of_the_last_ten_minutes_is_not_asked_for_again(self):
         self.all_limited(60)
