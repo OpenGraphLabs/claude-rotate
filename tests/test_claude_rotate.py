@@ -392,6 +392,51 @@ class Helpers(unittest.TestCase):
         self.assertEqual([e for e in events if e["run"] == run and e["event"] == "limit_ignored"], [])
         self.m.STATE.unlink()
 
+    def test_a_banner_leaves_a_hooks_evidence_alone(self):
+        # The banner of a limit a hook already reported names no window: it must not replace the
+        # record that a later /usage answer can end.
+        (self.m.ACCOUNTS / "a").mkdir(parents=True, exist_ok=True)
+        cfg = {**self.m.DEFAULTS, "order": ["default", "a"]}
+        run = "bannered"
+        self.m.write_json(self.m.RUNS / f"{run}.session.json", {"session_id": "s"})
+        self.m.write_json(self.m.STATE, {"a": {"limited_until": 10**12}})
+        env = {"CLAUDE_ROTATE_MODEL_SWITCH": "1", "CLAUDE_ROTATE_CHECK_LIMITS": "0"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "load_config", lambda: cfg):
+            self.m.signal_limit("default", run, LIMIT_TEXT, "StopFailure")
+            self.m.signal_limit("default", run, "Usage limit reached · resets 3pm", "terminal_banner")
+        self.assertEqual(self.m.read_json(self.m.STATE, {})["default"]["message"], LIMIT_TEXT)
+        self.assertEqual(self.m.read_json(self.m.RUNS / f"{run}.limit.json", {})["source"], "StopFailure")
+        events = [json.loads(line) for line in (self.m.HOME / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["event"], e["source"]) for e in events if e["run"] == run],
+                         [("limit_detected", "StopFailure"), ("limit_ignored", "terminal_banner")])
+        self.m.STATE.unlink()
+
+    def test_only_a_hook_that_could_move_the_session_waits_for_usage(self):
+        (self.m.ACCOUNTS / "a").mkdir(parents=True, exist_ok=True)
+        cfg = {**self.m.DEFAULTS, "order": ["default", "a"]}
+        far = {"limited_until": 10**12}
+        cases = (("StopFailure", LIMIT_TEXT, {"a": far}, ["a"]),            # no account free
+                 ("StopFailure", FABLE_TEXT, {"a": {"models": {"fable": far}}}, ["a"]),  # a fallback
+                 ("StopFailure", LIMIT_TEXT, {}, None),                      # a is free
+                 ("terminal_banner", "Usage limit reached · resets 3pm", {"a": far}, None),
+                 ("SubagentStop", FABLE_TEXT, {"a": {"models": {"fable": far}}}, None))
+        for i, (source, text, state, asked) in enumerate(cases):
+            with self.subTest(source=source, text=text):
+                run = f"waits{i}"
+                self.m.write_json(self.m.RUNS / f"{run}.session.json", {"session_id": "s"})
+                self.m.write_json(self.m.STATE, state)
+                with mock.patch.dict(os.environ, {"CLAUDE_ROTATE_MODEL_SWITCH": "1"}), \
+                        mock.patch.object(self.m, "load_config", lambda: cfg), \
+                        mock.patch.object(self.m, "verify_limits"), \
+                        mock.patch.object(self.m, "recheck_limits") as recheck:
+                    self.m.signal_limit("default", run, text, source)
+                self.assertEqual([c.args[0] for c in recheck.call_args_list], [asked] if asked else [])
+                events = [json.loads(line) for line in
+                          (self.m.HOME / "events.jsonl").read_text().splitlines()]
+                self.assertEqual(len([e for e in events if e["run"] == run
+                                      and e["event"] == "limit_detected"]), 1)
+        self.m.STATE.unlink()
+
     def test_account_move_switches_when_session_model_is_limited_there(self):
         cfg = {"order": ["default", "a"], "model_fallbacks": {"fable": "claude-opus-5-5"}}
         (self.m.ACCOUNTS / "a").mkdir(parents=True, exist_ok=True)

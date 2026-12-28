@@ -194,8 +194,10 @@ limited accounts whose answer is older than ten minutes, waits for it, and decid
 
 - at a launch, when no account is free, or none has the model free that a resumed session wants
   back (up to 30 s; the terminal says `asking Claude Code for the usage of ...`);
-- at a limit, when no other account is free, or the session would have to go to a fallback model
-  (up to 20 s inside the hook, 30 s after a `claude -p` run).
+- at a limit a hook reports, when no other account is free, or the session would have to go to a
+  fallback model (up to 20 s inside the hook, 30 s after a `claude -p` run). A subagent's limit
+  that is only recorded does not wait, and neither does the terminal banner, whose signal comes
+  from the wrapper's own terminal loop.
 
 An account is asked at most once in ten minutes, so a `/usage` that gives no answer costs one wait.
 These checks are logged as `limits_checked` with `"recheck": true`.
@@ -357,8 +359,8 @@ The resumed session is the parent, not the subagent that hit a limit. Interrupte
 work may need to be restarted by that parent; rotation does not preserve live child processes.
 Every account launch gets a different run id so a late hook cannot stop the new account's run.
 If no alternative is free, the limit is still recorded and Claude is left running. Such a session
-is not watched: it moves the next time it meets its limit (when you send a message, or Claude Code
-retries) and an account is free by then.
+is not watched: it moves the next time its hooks report the limit (when you send a message, or
+Claude Code retries) and an account is free by then. The terminal banner is read once per launch.
 
 Files:
 

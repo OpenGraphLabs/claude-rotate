@@ -68,8 +68,9 @@ A limit can also end before the time it was recorded with (a reset is granted, t
 and only /usage shows that. So where a recorded limit is about to cost something (no account free
 for a launch or for a move, or none with the session's model free) the wrapper first has Claude
 Code fetch /usage again for the limited accounts whose answer is older than ten minutes, waits for
-it (a hook up to 20 s, a launch 30 s), and decides on what it says. A session that met its limit
-while no account was free stays where it is, and moves at its next limit once one is.
+it (a hook up to 20 s, a launch 30 s), and decides on what it says. A terminal banner never waits.
+A session that met its limit while no account was free stays where it is, and moves at the next
+limit its hooks report once one is.
 
 usage:
   claude-rotate [claude args...]              run claude on the first account that is not limited
@@ -781,23 +782,39 @@ def log_event(run, account, event, **fields):
 
 
 def signal_limit(account, run, message, source):
-    """Persist evidence before asking the parent to stop. First signal per launch wins, except that
-    a subagent's limit on a model with a fallback is only recorded and leaves the parent running."""
+    """Persist evidence before asking the parent to stop. The first signal of a launch that asks for
+    a stop wins, except that a subagent's limit on a model with a fallback is only recorded and
+    leaves the parent running. A hook that finds no account on record where the session keeps its
+    model has /usage asked again first (recheck_limits) and decides on what that says. The wait is
+    outside the run's lock, and a terminal banner never waits: its signal comes from the wrapper's
+    own terminal loop, which has to go on forwarding."""
     RUNS.mkdir(parents=True, exist_ok=True)
+    limited = decide_limit(account, run, message, source, defer=source != "terminal_banner")
+    if limited:
+        recheck_limits(limited, HOOK_RECHECK_TIMEOUT, quiet=True)
+        decide_limit(account, run, message, source, defer=False)
+
+
+def decide_limit(account, run, message, source, defer):
+    """Record a limit and ask the wrapper to stop when the session can go on elsewhere. With
+    `defer`, a limit that leaves no such place on record is recorded and its evidence held, and
+    the accounts worth asking /usage about are returned for the caller to decide again."""
     with open(RUNS / f"{run}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         evidence_file, session_file = RUNS / f"{run}.limit.json", RUNS / f"{run}.session.json"
         stop_file = RUNS / f"{run}.stop"
         # A wrapper older than per-launch run ids keeps one run id and never deletes this file, so
         # evidence older than the latest SessionStart is from an earlier launch and does not count.
-        # Nor does evidence that asked for no stop, because no account was free then: one may be
-        # free by now, and the session's next limit is the moment to move it.
+        # Nor does a hook's evidence that asked for no stop, because no account was free then: one
+        # may be free by now, and the session's next limit is the moment to move it. A banner adds
+        # nothing to evidence a hook left: it names no window and no model.
         if evidence_file.exists() and (
                 not session_file.exists()
                 or evidence_file.stat().st_mtime >= session_file.stat().st_mtime) and (
-                stop_file.exists() or read_json(evidence_file, {}).get("stop")):
+                source == "terminal_banner" or stop_file.exists()
+                or read_json(evidence_file, {}).get("stop")):
             log_event(run, account, "limit_ignored", source=source, reason="already_signalled")
-            return
+            return None
         now, cfg = time.time(), load_config()
         # Hooks always run this file, but a wrapper started before model fallbacks keeps its old
         # code: asking it to stop for a model switch would end the session instead.
@@ -821,9 +838,13 @@ def signal_limit(account, run, message, source):
                     limited_accounts(cfg, state, now, account))
 
         model, until, target, limited = with_state(record)
-        if not keeps_model(target, own) and recheck_limits(limited, HOOK_RECHECK_TIMEOUT, quiet=True):
-            target = with_state(lambda state: switch_for(
-                cfg, state, account, time.time(), model, model_switch, current, own))
+        recorded_only = bool(source == "SubagentStop" and model_switch and model
+                             and cfg["model_fallbacks"].get(model))
+        evidence = {"account": account, "message": message[:1000], "source": source,
+                    "recorded_at": now, "model": model, "limited_until": until, "stop": False}
+        if defer and limited and not recorded_only and not keeps_model(target, own):
+            write_json(evidence_file, evidence)
+            return limited
         log_event(run, account, "limit_detected", source=source, model=model,
                   limited_until=until, session_id=session.get("session_id"),
                   next_account=target and target[0], next_model=target and target[1])
@@ -831,17 +852,16 @@ def signal_limit(account, run, message, source):
         if not model_switch and model and cfg["model_fallbacks"].get(model):
             log_event(run, account, "old_wrapper", reason="no_model_switch",
                       withheld=cfg["model_fallbacks"][model])
-        if source == "SubagentStop" and model_switch and model and cfg["model_fallbacks"].get(model):
+        if recorded_only:
             log_event(run, account, "rotation_skipped", reason="subagent_model_limit")
-            return
-        stop = bool(target and session.get("session_id"))
-        evidence = {"account": account, "message": message[:1000], "source": source,
-                    "recorded_at": now, "model": model, "limited_until": until, "stop": stop}
+            return None
+        evidence["stop"] = bool(target and session.get("session_id"))
         write_json(evidence_file, evidence)
-        if stop:
+        if evidence["stop"]:
             stop_file.touch()
         elif not session.get("session_id"):
             log_event(run, account, "rotation_skipped", reason="missing_session")
+        return None
 
 
 def background_limit(account, run, message, source):
